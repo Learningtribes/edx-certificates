@@ -126,7 +126,7 @@ def main():
                 score = xqueue_body.get('score', 0)
                 pdf_info = xqueue_body.get('pdf_info', None)
                 if last_course != course_id or \
-                        cert.long_course != course_name.encode('utf-8') or \
+                        cert.long_course != course_name or \
                         cert.pdf_info != pdf_info:
                     log.info("creating a new cert object")
                     cert = CertificateGen(
@@ -134,7 +134,7 @@ def main():
                         template_pdf,
                         aws_id=args.aws_id,
                         aws_key=args.aws_key,
-                        long_course=course_name.encode('utf-8'),
+                        long_course=course_name,
                         pdf_info=pdf_info,
                         is_example_certificate=is_example_certificate
                     )
@@ -156,17 +156,17 @@ def main():
                 log.info(
                     "Generating certificate for {username} ({name}), "
                     "in {course_id}, with grade {grade}".format(
-                        username=username.encode('utf-8'),
-                        name=name.encode('utf-8'),
-                        course_id=course_id.encode('utf-8'),
+                        username=username,
+                        name=name,
+                        course_id=course_id,
                         grade=grade,
                     )
                 )
                 (download_uuid,
                  verify_uuid,
                  download_url,
-                 png_url) = cert.create_and_upload(name.encode('utf-8'),
-                                                        username.encode('utf-8'),
+                 png_url) = cert.create_and_upload(name,
+                                                        username,
                                                         employee_id,
                                                         grade=grade,
                                                         designation=designation,
@@ -192,7 +192,7 @@ def main():
                     "({username} {course_id}) "
                     "{exception_type}: {exception}: "
                     "{file_name}:{line_number}".format(
-                        username=username.encode('utf-8'),
+                        username=username,
                         course_id=course_id,
                         exception_type=exc_type,
                         exception=e,

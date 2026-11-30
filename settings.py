@@ -9,19 +9,23 @@ import os
 import yaml
 
 from logsettings import get_logger_config
-from path import path
 
 
-ROOT_PATH = path(__file__).dirname()
+# pathlib, not the third-party `path` package: that package renamed `path` to `Path` in
+# version 7 and the old name is gone. pathlib is stdlib and covers every use here.
+from pathlib import Path
+
+
+ROOT_PATH = Path(__file__).resolve().parent
 REPO_PATH = ROOT_PATH
-ENV_ROOT = REPO_PATH.dirname()
+ENV_ROOT = REPO_PATH.parent
 
 # Override CERT_PRIVATE_DIR if you have have private templates, fonts, etc.
 CERT_PRIVATE_DIR = REPO_PATH
 
 # If CERT_PRIVATE_DIR is set in the environment use it
 if 'CERT_PRIVATE_DIR' in os.environ:
-    CERT_PRIVATE_DIR = path(os.environ['CERT_PRIVATE_DIR'])
+    CERT_PRIVATE_DIR = Path(os.environ['CERT_PRIVATE_DIR'])
 
 # This directory and file must exist in CERT_PRIVATE_DIR
 # if you are using custom templates and custom cert config
@@ -57,8 +61,16 @@ CERT_FILENAME = 'Certificate.pdf'
 # to the bucket.
 CERT_AWS_ID = None
 CERT_AWS_KEY = None
+# Region of CERT_BUCKET. boto2 resolved this implicitly and fell back to the
+# classic us-east-1 endpoint; boto3 has no such fallback, so the default here
+# reproduces the old behaviour and env.json can override it per deployment.
+CERT_AWS_REGION = 'us-east-1'
 # Update this with your bucket name
 CERT_BUCKET = ''
+# Directory holding the course-wide fallback ``certificate-template.pdf``. This used
+# to be a literal inside gen_cert.py, which meant the generator could only run on a
+# host that already had the platform checkout at that exact path.
+CERT_TEMPLATE_DIR = '/edx/app/edxapp/edx-platform/lms/static/certificates'
 CERT_WEB_ROOT = '/var/tmp'
 # when set to true this will copy the generated certificate
 # to the CERT_WEB_ROOT. This is not something you want to do
@@ -136,6 +148,8 @@ if os.path.isfile(ENV_ROOT / "auth.json"):
     QUEUE_AUTH_PASS = ENV_TOKENS.get('QUEUE_AUTH_PASS', '')
     CERT_AWS_KEY = ENV_TOKENS.get('CERT_AWS_KEY', CERT_AWS_KEY)
     CERT_AWS_ID = ENV_TOKENS.get('CERT_AWS_ID', CERT_AWS_ID)
+    CERT_AWS_REGION = ENV_TOKENS.get('CERT_AWS_REGION', CERT_AWS_REGION)
+    CERT_TEMPLATE_DIR = ENV_TOKENS.get('CERT_TEMPLATE_DIR', CERT_TEMPLATE_DIR)
     DEFAULT_ORG = ENV_TOKENS.get('DEFAULT_ORG', DEFAULT_ORG)
 
 
@@ -145,4 +159,6 @@ if os.path.isfile(ENV_ROOT / "auth.json"):
 TEMPLATE_DIR = os.path.join(CERT_PRIVATE_DIR, TEMPLATE_DATA_SUBDIR)
 
 with open(os.path.join(CERT_PRIVATE_DIR, CERT_DATA_FILE)) as f:
-    CERT_DATA = yaml.load(f.read().decode("utf-8"))
+    # Text mode already decodes; safe_load refuses arbitrary ``!!python`` tags and
+    # satisfies PyYAML 6, where the Loader argument became mandatory.
+    CERT_DATA = yaml.safe_load(f.read())

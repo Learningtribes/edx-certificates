@@ -3,19 +3,20 @@
 import copy
 import datetime
 import gnupg
+import io
 import math
 import os
 import re
 import shutil
-import StringIO
-import urllib
+import urllib.parse
 import uuid
+from functools import reduce
 import unicodedata
 import zipfile
 import fitz
 
 from reportlab.platypus import Paragraph
-from PyPDF2 import PdfFileWriter, PdfFileReader
+from pypdf import PdfReader, PdfWriter
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
 from reportlab.lib.fonts import addMapping
@@ -27,7 +28,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 from reportlab.pdfbase.pdfmetrics import stringWidth
 from glob import glob
-from HTMLParser import HTMLParser
+from html import unescape
 
 import settings
 import collections
@@ -35,8 +36,8 @@ import itertools
 import logging.config
 import reportlab.rl_config
 import tempfile
-import boto.s3
-from boto.s3.key import Key
+import boto3
+from botocore.exceptions import ClientError
 from bidi.algorithm import get_display
 import arabic_reshaper
 from PIL import Image
@@ -47,9 +48,35 @@ reportlab.rl_config.warnOnMissingFontGlyphs = 0
 
 
 
-RE_ISODATES = re.compile("(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})")
+RE_ISODATES = re.compile(r"(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})")
 TEMPLATE_DIR = settings.TEMPLATE_DIR
 BUCKET = settings.CERT_BUCKET
+
+
+class CertificateGenerationError(Exception):
+    """Raised when a certificate cannot be produced correctly.
+
+    Historically a software failure here was written to disk as a zero-byte
+    artefact, so ``CertificateGenerationError`` exists to make those cases
+    loud instead of silently broken.
+    """
+
+
+def _s3_client():
+    """boto3 S3 client from the CERT_AWS_* settings.
+
+    boto2 accepted a bare key/secret pair and resolved the region itself,
+    defaulting to the classic us-east-1 endpoint. boto3 refuses to guess, so
+    the region is stated explicitly and stays overridable from env.json.
+    """
+    return boto3.client(
+        's3',
+        aws_access_key_id=settings.CERT_AWS_ID or None,
+        aws_secret_access_key=settings.CERT_AWS_KEY or None,
+        region_name=getattr(settings, 'CERT_AWS_REGION', None) or 'us-east-1',
+    )
+
+
 CERT_KEY_ID = settings.CERT_KEY_ID
 logging.config.dictConfig(settings.LOGGING)
 log = logging.getLogger('certificates.' + __name__)
@@ -80,9 +107,9 @@ for font_file in glob('{0}/fonts/*.ttf'.format(TEMPLATE_DIR)):
 # These are small, so let's just load them at import time and keep them around
 # so we don't have to keep doing the file I/o
 BLANK_PDFS = {
-    'landscape-A4': PdfFileReader(file("{0}/blank.pdf".format(TEMPLATE_DIR), "rb")),
-    'landscape-letter': PdfFileReader(file("{0}/blank-letter.pdf".format(TEMPLATE_DIR), "rb")),
-    'portrait-A4': PdfFileReader(file("{0}/blank-portrait-A4.pdf".format(TEMPLATE_DIR), "rb")),
+    'landscape-A4': PdfReader(open("{0}/blank.pdf".format(TEMPLATE_DIR), "rb")),
+    'landscape-letter': PdfReader(open("{0}/blank-letter.pdf".format(TEMPLATE_DIR), "rb")),
+    'portrait-A4': PdfReader(open("{0}/blank-portrait-A4.pdf".format(TEMPLATE_DIR), "rb")),
 }
 
 
@@ -137,7 +164,8 @@ def font_for_string(fontlist, ustring):
     """
     # TODO: There's probably a way to do this by consulting reportlab that
     #       doesn't require re-loading the font files at all
-    ustring = unicode(ustring)
+    if isinstance(ustring, bytes):
+        ustring = ustring.decode('utf-8')
     if fontlist and not ustring:
         return fontlist[0]
     for fonttuple in fontlist:
@@ -147,7 +175,7 @@ def font_for_string(fontlist, ustring):
             warnstring = "Missing or invalid font specification {fonttag} " \
                          "rendering string '{ustring}'.\nFontlist: {fontlist}".format(
                              fonttag=fonttag,
-                             ustring=ustring.encode('utf-8'),
+                             ustring=ustring,
                              fontlist=fontlist,
                             )
             log.warning(warnstring)
@@ -158,7 +186,7 @@ def font_for_string(fontlist, ustring):
     # No font we tested supports this string, throw an exception.
     # Then a human can and should install better fonts
     raise ValueError("Nothing in fontlist supports string '{0}'. Fontlist: {1}".format(
-        ustring.encode('utf-8'),
+        ustring,
         repr(fontlist),
     ))
 
@@ -236,12 +264,12 @@ class CertificateGen(object):
 
         def interstitial_factory():
             """ Generate default values for interstitial_texts defaultdict """
-            return itertools.repeat(cert_data.get('interstitial', {}).get('Pass', '')).next
+            return itertools.repeat(cert_data.get('interstitial', {}).get('Pass', '')).__next__
 
         # lookup long names from the course_id
         try:
-            self.long_org = long_org or cert_data.get('LONG_ORG', '').encode('utf-8') or settings.DEFAULT_ORG
-            self.long_course = long_course or cert_data.get('LONG_COURSE', '').encode('utf-8')
+            self.long_org = long_org or cert_data.get('LONG_ORG', '') or settings.DEFAULT_ORG
+            self.long_course = long_course or cert_data.get('LONG_COURSE', '')
             self.interstitial_texts = collections.defaultdict(interstitial_factory())
             self.interstitial_texts.update(cert_data.get('interstitial', {}))
             self.pdf_info = pdf_info
@@ -267,8 +295,7 @@ class CertificateGen(object):
         # Else if a value is passed in to the constructor (eg, from xqueue), it is used,
         # Else, the filename is calculated from the version and course_id.
         template_pdf = cert_data.get('TEMPLATEFILE', template_pdf)
-        template_prefix = "/edx/app/edxapp/edx-platform/lms/static/certificates"
-        template_pdf_filename = "{0}/certificate-template.pdf".format(template_prefix)
+        template_pdf_filename = "{0}/certificate-template.pdf".format(settings.CERT_TEMPLATE_DIR)
         if template_pdf and pdf_info:
             template_pdf_filename = "{0}/{1}".format(pdf_info.get("template_dir"), template_pdf)
             if 'verified' in template_pdf:
@@ -276,7 +303,7 @@ class CertificateGen(object):
         log.info(pdf_info)
         log.info("template_filename: {}".format(template_pdf_filename))
         try:
-            self.template_pdf = PdfFileReader(file(template_pdf_filename, "rb"))
+            self.template_pdf = PdfReader(open(template_pdf_filename, "rb"))
         except IOError as e:
             log.critical("I/O error ({0}): {1} opening {2}".format(e.errno, e.strerror, template_pdf_filename))
             raise
@@ -313,11 +340,12 @@ class CertificateGen(object):
         set upload to False if you do not want to upload to S3,
         this will also keep temporary files that are created.
 
-        returns a tuple containing the UUIDs for download, verify and
-        the full download URL.  If upload is set to False
-        download_url in the return will be None
+        returns a tuple containing the UUIDs for download and verify, the full
+        download URL, and the preview image URL. If upload is set to False
+        download_url in the return will be None; png_url is only ever set for
+        example certificates.
 
-        return (download_uuid, verify_uuid, download_url)
+        return (download_uuid, verify_uuid, download_url, png_url)
 
         verify_uuid will be None if there is no verification signature
 
@@ -327,7 +355,6 @@ class CertificateGen(object):
         download_url = None
         png_url = None
         s3_conn = None
-        bucket = None
         self.score = score
         self.issued_date = issued_date
         self.json_date = json_date
@@ -336,9 +363,12 @@ class CertificateGen(object):
 
         certificates_path = os.path.join(self.dir_prefix, S3_CERT_PATH)
         verify_path = os.path.join(self.dir_prefix, S3_VERIFY_PATH)
-        username = unicodedata.normalize('NFD', username.decode('utf-8')).encode('ascii', 'ignore')
+        username = unicodedata.normalize('NFD', username).encode('ascii', 'ignore').decode('ascii')
         filename = "{0}_{1}_Certificate.pdf".format(username, self.course_id)
-        filename = filename.replace(":", "-")
+        # Only ':' was sanitised, so a legacy slash-separated course key turned the
+        # file name into a path and the PDF landed in a subdirectory of its own.
+        for separator in (':', '/', '\\'):
+            filename = filename.replace(separator, '-')
 
         (download_uuid, verify_uuid, download_url, png_url) = self._generate_certificate(student_name=name,
                                                                                 employee_id=employee_id,
@@ -353,8 +383,10 @@ class CertificateGen(object):
         my_certs_path = os.path.join(certificates_path, download_uuid)
         my_verify_path = os.path.join(verify_path, verify_uuid)
         if upload:
-            s3_conn = boto.connect_s3(settings.CERT_AWS_ID, settings.CERT_AWS_KEY)
-            bucket = s3_conn.get_bucket(BUCKET)
+            s3_conn = _s3_client()
+            # boto2's get_bucket() validated existence and credentials up front;
+            # head_bucket keeps that fail-fast behaviour.
+            s3_conn.head_bucket(Bucket=BUCKET)
         if upload or copy_to_webroot:
             for subtree in (my_certs_path, my_verify_path):
                 for dirpath, dirnames, filenames in os.walk(subtree):
@@ -365,8 +397,10 @@ class CertificateGen(object):
 
                         if upload:
                             try:
-                                key = Key(bucket, name=dest_path)
-                                key.set_contents_from_filename(local_path, policy='public-read')
+                                s3_conn.upload_file(
+                                    local_path, BUCKET, dest_path,
+                                    ExtraArgs={'ACL': 'public-read'},
+                                )
                             except:
                                 raise
                             else:
@@ -439,11 +473,11 @@ class CertificateGen(object):
         download_uuid = uuid.uuid4().hex
         download_url = "{base_url}/{cert}/{uuid}/{file}".format(
             base_url=settings.CERT_DOWNLOAD_URL,
-            cert=S3_CERT_PATH, uuid=download_uuid, file=urllib.quote(filename))
+            cert=S3_CERT_PATH, uuid=download_uuid, file=urllib.parse.quote(filename))
         filename = os.path.join(download_dir, download_uuid, filename)
 
         # This file is overlaid on the template certificate
-        overlay_pdf_buffer = StringIO.StringIO()
+        overlay_pdf_buffer = io.BytesIO()
         c = canvas.Canvas(overlay_pdf_buffer, pagesize=landscape(A4))
 
         # 0 0 - normal
@@ -573,12 +607,12 @@ class CertificateGen(object):
             # unusual characters
             style = styleOpenSans
             style.leading = 10
-            width = stringWidth(student_name.decode('utf-8'), 'OpenSans-Bold', 34) / mm
+            width = stringWidth(student_name, 'OpenSans-Bold', 34) / mm
             paragraph_string = "<b>{0}</b>".format(student_name)
 
             if self._use_unicode_font(student_name):
                 style = styleArial
-                width = stringWidth(student_name.decode('utf-8'), 'Arial Unicode', 34) / mm
+                width = stringWidth(student_name, 'Arial Unicode', 34) / mm
                 # There is no bold styling for Arial :(
                 paragraph_string = "{0}".format(student_name)
 
@@ -647,7 +681,7 @@ class CertificateGen(object):
             styleOpenSans.alignment = TA_LEFT
 
             paragraph_string = u"<b><i>{0}: {1}</i></b>".format(
-                self.course, self.long_course.decode('utf-8'))
+                self.course, self.long_course)
             paragraph = Paragraph(paragraph_string, styleOpenSans)
             # paragraph.wrapOn(c, WIDTH * mm, HEIGHT * mm)
             if 'PH207x' in self.course:
@@ -670,7 +704,7 @@ class CertificateGen(object):
             paragraph_string = "a course of study offered by <b>{0}</b>" \
                                ", an online learning<br /><br />initiative of " \
                                "<b>{1}</b> through <b>edX</b>.".format(
-                self.org, self.long_org.decode('utf-8'))
+                self.org, self.long_org)
 
             paragraph = Paragraph(paragraph_string, styleOpenSansLight)
             paragraph.wrapOn(c, WIDTH * mm, HEIGHT * mm)
@@ -710,10 +744,10 @@ class CertificateGen(object):
             style.alignment = TA_CENTER
 
             paremeters = {
-                "name": student_name.decode('utf-8'),
+                "name": student_name,
                 "employee_id": employee_id,
                 "issued_date": self.issued_date,
-                "course_name": self.long_course.decode('utf-8'),
+                "course_name": self.long_course,
                 "grade": self.score,
                 "duration": self.duration,
                 "completion_date": self.completion_date,
@@ -788,21 +822,21 @@ class CertificateGen(object):
         c.save()
 
         # Merge the overlay with the template, then write it to file
-        output = PdfFileWriter()
-        overlay = PdfFileReader(overlay_pdf_buffer)
+        output = PdfWriter()
+        overlay = PdfReader(overlay_pdf_buffer)
 
         # We need a page to overlay on.
         # So that we don't have to open the template
         # several times, we open a blank pdf several times instead
         # (much faster)
-        final_certificate = copy.copy(BLANK_PDFS['landscape-A4']).getPage(0)
-        final_certificate.mergePage(self.template_pdf.getPage(0))
-        final_certificate.mergePage(overlay.getPage(0))
+        final_certificate = copy.copy(BLANK_PDFS['landscape-A4']).pages[0]
+        final_certificate.merge_page(self.template_pdf.pages[0])
+        final_certificate.merge_page(overlay.pages[0])
 
-        output.addPage(final_certificate)
+        output.add_page(final_certificate)
 
         self._ensure_dir(filename)
-        outputStream = file(filename, "wb")
+        outputStream = open(filename, "wb")
         output.write(outputStream)
         outputStream.close()
 
@@ -844,18 +878,15 @@ class CertificateGen(object):
             mat = fitz.Matrix(resolution_ratio, resolution_ratio)
 
             # Render page to image
-            pix = first_page.getPixmap(alpha=False, matrix=mat)
+            pix = first_page.get_pixmap(alpha=False, matrix=mat)
 
             # Convert pixmap to PIL image
             image = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
 
-            # Resize image to match output resolution
-            width = int(pix.width)
-            height = int(pix.height)
-            resized_image = image.resize((width, height), Image.ANTIALIAS)
-
-            # Save image as PNG
-            resized_image.save(filename_png, dpi=(output_resolution, output_resolution))
+            # The old resize((pix.width, pix.height)) restated the source size, so
+            # it was a no-op that only existed to reach for Image.ANTIALIAS; that
+            # constant is gone in Pillow 10 and the step is dropped with it.
+            image.save(filename_png, dpi=(output_resolution, output_resolution))
 
             return True
         except Exception as e:
@@ -870,6 +901,7 @@ class CertificateGen(object):
         filename=TARGET_FILENAME,
         grade=None,
         designation=None,
+        employee_id=None,
     ):
         """
         We have a new set of certificates that we want to generate which means brand new generation of certs
@@ -888,7 +920,7 @@ class CertificateGen(object):
         filename = os.path.join(download_dir, download_uuid, filename)
 
         # This file is overlaid on the template certificate
-        overlay_pdf_buffer = StringIO.StringIO()
+        overlay_pdf_buffer = io.BytesIO()
         c = canvas.Canvas(overlay_pdf_buffer, pagesize=landscape(letter))
 
         styleOpenSans = ParagraphStyle(name="opensans-regular", leading=10,
@@ -962,7 +994,6 @@ class CertificateGen(object):
         # HTML Parser ####
         # Since the final string is HTML in a PDF we need to un-escape the html
         # when calculating the string width.
-        html = HTMLParser()
 
         # ELEM: Metacopy
         styleAvenirNext = ParagraphStyle(name="avenirnext-regular", fontName='AvenirNext-Regular')
@@ -995,28 +1026,28 @@ class CertificateGen(object):
 
         style = styleAvenirStudentName
 
-        html_student_name = html.unescape(student_name)
-        larger_width = stringWidth(html_student_name.decode('utf-8'),
+        html_student_name = unescape(student_name)
+        larger_width = stringWidth(html_student_name,
                                    'AvenirNext-DemiBold', style_type_name_size) / mm
         smaller_width = stringWidth(
-            html_student_name.decode('utf-8'),
+            html_student_name,
             'AvenirNext-DemiBold', style_type_name_small_size) / mm
 
         # TODO: get all strings working reshaped and handling bi-directional strings
-        paragraph_string = arabic_reshaper.reshape(student_name.decode('utf-8'))
+        paragraph_string = arabic_reshaper.reshape(student_name)
         paragraph_string = get_display(paragraph_string)
 
         # Avenir only supports Latin-1
         # Switch to using OpenSans if we can
         if self._use_non_latin(student_name):
             style = styleOpenSans
-            larger_width = stringWidth(html_student_name.decode('utf-8'),
+            larger_width = stringWidth(html_student_name,
                                        'OpenSans-Regular', style_type_name_size) / mm
 
         # if we can't use OpenSans, use Arial
         if self._use_unicode_font(student_name):
             style = styleArial
-            larger_width = stringWidth(html_student_name.decode('utf-8'),
+            larger_width = stringWidth(html_student_name,
                                        'Arial Unicode', style_type_name_size) / mm
 
         # if the name is too long, shrink the font size
@@ -1058,10 +1089,10 @@ class CertificateGen(object):
             styleAvenirCourseName.textColor = v_style_color_course
 
         paragraph_string = u"{0}: {1}".format(self.course, self.long_course)
-        html_paragraph_string = html.unescape(paragraph_string)
-        larger_width = stringWidth(html_paragraph_string.decode('utf-8'),
+        html_paragraph_string = unescape(paragraph_string)
+        larger_width = stringWidth(html_paragraph_string,
                                    'AvenirNext-DemiBold', style_type_course_size) / mm
-        smaller_width = stringWidth(html_paragraph_string.decode('utf-8'),
+        smaller_width = stringWidth(html_paragraph_string,
                                     'AvenirNext-DemiBold', style_type_course_small_size) / mm
 
         if larger_width < MAX_WIDTH:
@@ -1089,7 +1120,7 @@ class CertificateGen(object):
         paragraph_string = "{2} offered by {0}" \
                            ", an online learning<br /><br />initiative of " \
                            "{1} through edX.".format(
-                               self.org, self.long_org.decode('utf-8'), self.course_association_text)
+                               self.org, self.long_org, self.course_association_text)
 
         paragraph = Paragraph(paragraph_string, styleAvenirNext)
         paragraph.wrapOn(c, WIDTH * mm, HEIGHT * mm)
@@ -1129,23 +1160,23 @@ class CertificateGen(object):
         c.save()
 
         # Merge the overlay with the template, then write it to file
-        output = PdfFileWriter()
-        overlay = PdfFileReader(overlay_pdf_buffer)
+        output = PdfWriter()
+        overlay = PdfReader(overlay_pdf_buffer)
 
         # We need a page to overlay on.
         # So that we don't have to open the template
         # several times, we open a blank pdf several times instead
         # (much faster)
 
-        final_certificate = copy.copy(BLANK_PDFS['landscape-letter']).getPage(0)
-        final_certificate.mergePage(self.template_pdf.getPage(0))
-        final_certificate.mergePage(overlay.getPage(0))
+        final_certificate = copy.copy(BLANK_PDFS['landscape-letter']).pages[0]
+        final_certificate.merge_page(self.template_pdf.pages[0])
+        final_certificate.merge_page(overlay.pages[0])
 
-        output.addPage(final_certificate)
+        output.add_page(final_certificate)
 
         self._ensure_dir(filename)
 
-        outputStream = file(filename, "wb")
+        outputStream = open(filename, "wb")
         output.write(outputStream)
         outputStream.close()
 
@@ -1157,7 +1188,7 @@ class CertificateGen(object):
             download_url
         )
 
-        return (download_uuid, verify_uuid, download_url)
+        return (download_uuid, verify_uuid, download_url, None)
 
     def _generate_mit_pe_certificate(
         self,
@@ -1167,6 +1198,7 @@ class CertificateGen(object):
         filename=TARGET_FILENAME,
         grade=None,
         designation=None,
+        employee_id=None,
     ):
         """
         Generate the BigDataX certs
@@ -1185,7 +1217,7 @@ class CertificateGen(object):
         filename = os.path.join(download_dir, download_uuid, filename)
 
         # This file is overlaid on the template certificate
-        overlay_pdf_buffer = StringIO.StringIO()
+        overlay_pdf_buffer = io.BytesIO()
         c = canvas.Canvas(overlay_pdf_buffer)
         c.setPageSize((WIDTH * mm, HEIGHT * mm))
 
@@ -1213,7 +1245,6 @@ class CertificateGen(object):
         # HTML Parser
         # Since the final string is HTML in a PDF we need to un-escape the html
         # when calculating the string width.
-        html = HTMLParser()
 
         # ELEM: Student Name
         # default is to use Garamond for the name,
@@ -1229,20 +1260,20 @@ class CertificateGen(object):
 
         style = styleGaramondStudentName
 
-        html_student_name = html.unescape(student_name)
-        larger_width = stringWidth(html_student_name.decode('utf-8'),
+        html_student_name = unescape(student_name)
+        larger_width = stringWidth(html_student_name,
                                    'Garamond-Bold', style_type_name_size) / mm
-        smaller_width = stringWidth(html_student_name.decode('utf-8'),
+        smaller_width = stringWidth(html_student_name,
                                     'Garamond-Bold', style_type_name_small_size) / mm
 
-        paragraph_string = arabic_reshaper.reshape(student_name.decode('utf-8'))
+        paragraph_string = arabic_reshaper.reshape(student_name)
         paragraph_string = get_display(paragraph_string)
 
         # Garamond only supports Latin-1
         # if we can't use it, use Arial
         if self._use_unicode_font(student_name):
             style = styleUnicode
-            larger_width = stringWidth(html_student_name.decode('utf-8'),
+            larger_width = stringWidth(html_student_name,
                                        'Arial Unicode', style_type_name_size) / mm
 
         # if the name is too long, shrink the font size
@@ -1270,30 +1301,30 @@ class CertificateGen(object):
         c.save()
 
         # Merge the overlay with the template, then write it to file
-        output = PdfFileWriter()
-        overlay = PdfFileReader(overlay_pdf_buffer)
+        output = PdfWriter()
+        overlay = PdfReader(overlay_pdf_buffer)
 
         # We need a page to overlay on.
         # So that we don't have to open the template
         # several times, we open a blank pdf several times instead
         # (much faster)
 
-        blank_pdf = PdfFileReader(
-            file("{0}/blank-letter.pdf".format(TEMPLATE_DIR), "rb")
+        blank_pdf = PdfReader(
+            open("{0}/blank-letter.pdf".format(TEMPLATE_DIR), "rb")
         )
 
-        final_certificate = blank_pdf.getPage(0)
-        final_certificate.mergePage(self.template_pdf.getPage(0))
-        final_certificate.mergePage(overlay.getPage(0))
+        final_certificate = blank_pdf.pages[0]
+        final_certificate.merge_page(self.template_pdf.pages[0])
+        final_certificate.merge_page(overlay.pages[0])
 
-        output.addPage(final_certificate)
+        output.add_page(final_certificate)
 
         self._ensure_dir(filename)
 
-        outputStream = file(filename, "wb")
+        outputStream = open(filename, "wb")
         output.write(outputStream)
         outputStream.close()
-        return (download_uuid, verify_uuid, download_url)
+        return (download_uuid, verify_uuid, download_url, None)
 
     def _generate_verification_page(self, name, filename, output_dir, verify_uuid, download_url):
         """
@@ -1323,12 +1354,31 @@ class CertificateGen(object):
         signature_filename = os.path.join(output_dir, verify_uuid, signature_filename)
         self._ensure_dir(signature_filename)
         gpg = gnupg.GPG(homedir=settings.CERT_GPG_DIR)
-        gpg.encoding = 'utf-8'
 
-        with open(filename) as f:
-            signed_data = gpg.sign(data=f, default_key=CERT_KEY_ID, clearsign=False, detach=True).data
-        with open(signature_filename, 'w') as f:
-            f.write(signed_data.encode('utf-8'))
+        # ``filename`` points at a PDF: text mode would decode the bytes and
+        # blow up on the first non-UTF-8 sequence.
+        with open(filename, 'rb') as f:
+            signed = gpg.sign(
+                data=f, default_key=CERT_KEY_ID, clearsign=False, detach=True,
+            )
+
+        # GnuPG reports some failures through status only, with no exception and
+        # empty output: a read-only keyring or an unusable key produced a
+        # zero-byte .sig, which then shipped as a "successful" verification file
+        # and left every verification link unusable. Fail here instead.
+        if not signed or not signed.data:
+            raise CertificateGenerationError(
+                'GnuPG returned no signature for {0} using key {1} ({2})'.format(
+                    filename, CERT_KEY_ID,
+                    getattr(signed, 'status', None) or 'no status reported',
+                )
+            )
+
+        with open(signature_filename, 'wb') as f:
+            f.write(signed.data)
+
+        # ASCII-armoured output is text; the templates below interpolate it.
+        signed_data = signed.data.decode('utf-8')
 
         # create the validation page
         signature_download_url = "{verify_url}/{verify_path}/{verify_uuid}/{verify_filename}".format(
@@ -1369,14 +1419,14 @@ class CertificateGen(object):
         )
         type_map['honor']['img'] = ""
 
-        with open("{0}/{1}".format(TEMPLATE_DIR, valid_template)) as f:
-            valid_page = f.read().decode('utf-8')
+        with open("{0}/{1}".format(TEMPLATE_DIR, valid_template), encoding='utf-8') as f:
+            valid_page = f.read()
         valid_page = valid_page.format(
-            COURSE=self.course.decode('utf-8'),
-            COURSE_LONG=self.long_course.decode('utf-8'),
-            ORG=self.org.decode('utf-8'),
-            ORG_LONG=self.long_org.decode('utf-8'),
-            NAME=name.decode('utf-8'),
+            COURSE=self.course,
+            COURSE_LONG=self.long_course,
+            ORG=self.org,
+            ORG_LONG=self.long_org,
+            NAME=name,
             CERTIFICATE_ID=verify_uuid,
             SIGNATURE=signed_data,
             SIG_URL=signature_download_url,
@@ -1391,12 +1441,12 @@ class CertificateGen(object):
         )
 
         with open(os.path.join(
-                output_dir, verify_uuid, "valid.html"), 'w') as f:
-            f.write(valid_page.encode('utf-8'))
+                output_dir, verify_uuid, "valid.html"), 'w', encoding='utf-8') as f:
+            f.write(valid_page)
 
-        with open("{0}/{1}".format(TEMPLATE_DIR, verify_template)) as f:
-            verify_page = f.read().decode('utf-8').format(
-                NAME=name.decode('utf-8'),
+        with open("{0}/{1}".format(TEMPLATE_DIR, verify_template), encoding='utf-8') as f:
+            verify_page = f.read().format(
+                NAME=name,
                 SIG_URL=signature_download_url,
                 SIG_FILE=os.path.basename(signature_download_url),
                 CERT_KEY_ID=CERT_KEY_ID,
@@ -1407,8 +1457,8 @@ class CertificateGen(object):
             )
 
         with open(os.path.join(
-                output_dir, verify_uuid, "verify.html"), 'w') as f:
-            f.write(verify_page.encode('utf-8'))
+                output_dir, verify_uuid, "verify.html"), 'w', encoding='utf-8') as f:
+            f.write(verify_page)
 
     def _ensure_dir(self, f):
         d = os.path.dirname(f)
@@ -1423,7 +1473,7 @@ class CertificateGen(object):
         FIXME: methods using this should consider using font_for_string()
         instead.
         """
-        for character in string.decode('utf-8'):
+        for character in string:
             # I believe chinese characters are 0x4e00 to 0x9fff
             # Japanese kanji seem to be >= 0x3000
             if ord(character) >= value:
@@ -1460,6 +1510,7 @@ class CertificateGen(object):
         grade=None,
         designation=None,
         generate_date=None,
+        employee_id=None,
     ):
         """Generate a PDF certificate, signature and html files for validation.
 
@@ -1503,7 +1554,7 @@ class CertificateGen(object):
         filename = os.path.join(download_dir, download_uuid, filename)
 
         # This file is overlaid on the template certificate
-        overlay_pdf_buffer = StringIO.StringIO()
+        overlay_pdf_buffer = io.BytesIO()
         c = canvas.Canvas(overlay_pdf_buffer, pagesize=landscape(A4))
 
         # 0 0 - normal
@@ -1582,12 +1633,12 @@ class CertificateGen(object):
         # to Arial if there are unusual characters
         style = styleOpenSansLight
         style.fontSize = 34
-        width = stringWidth(student_name.decode('utf-8'), 'OpenSans-Bold', style.fontSize) / mm
+        width = stringWidth(student_name, 'OpenSans-Bold', style.fontSize) / mm
         paragraph_string = "<b>{0}</b>".format(student_name)
 
         if self._use_unicode_font(student_name):
             style = styleArial
-            width = stringWidth(student_name.decode('utf-8'), 'Arial Unicode', style.fontSize) / mm
+            width = stringWidth(student_name, 'Arial Unicode', style.fontSize) / mm
             # There is no bold styling for Arial :(
             paragraph_string = "{0}".format(student_name)
 
@@ -1647,20 +1698,20 @@ class CertificateGen(object):
         c.save()
 
         # Merge the overlay with the template, then write it to file
-        output = PdfFileWriter()
-        overlay = PdfFileReader(overlay_pdf_buffer)
+        output = PdfWriter()
+        overlay = PdfReader(overlay_pdf_buffer)
 
         # We render the final certificate by merging several rendered pages.
         # It is fastest if the bottom layer is blank and loaded from memory
-        final_certificate = copy.copy(BLANK_PDFS['landscape-A4']).getPage(0)
-        final_certificate.mergePage(self.template_pdf.getPage(0))
-        final_certificate.mergePage(overlay.getPage(0))
+        final_certificate = copy.copy(BLANK_PDFS['landscape-A4']).pages[0]
+        final_certificate.merge_page(self.template_pdf.pages[0])
+        final_certificate.merge_page(overlay.pages[0])
 
-        output.addPage(final_certificate)
+        output.add_page(final_certificate)
 
         self._ensure_dir(filename)
 
-        outputStream = file(filename, "wb")
+        outputStream = open(filename, "wb")
         output.write(outputStream)
         outputStream.close()
 
@@ -1673,7 +1724,7 @@ class CertificateGen(object):
                 download_url
             )
 
-        return (download_uuid, verify_uuid, download_url)
+        return (download_uuid, verify_uuid, download_url, None)
 
     def _generate_stanford_cme_certificate(
         self,
@@ -1684,6 +1735,7 @@ class CertificateGen(object):
         grade=None,
         designation=None,
         generate_date=None,
+        employee_id=None,
     ):
         """Generate a PDF certificate, signature and html files for validation.
 
@@ -1745,9 +1797,9 @@ class CertificateGen(object):
         gets_md_cert = False
         gets_md_cert_list = self.cert_data.get('MD_CERTS', [])
         gets_no_title = self.cert_data.get('NO_TITLE', [])
-        student_name = u"{}".format(student_name.decode('utf-8'))  # Ensure consistent handling
+        student_name = u"{}".format(student_name)  # Ensure consistent handling
         if designation and designation not in gets_no_title:
-            student_name = u"{}, {}".format(student_name, designation.decode('utf-8'))
+            student_name = u"{}, {}".format(student_name, designation)
         gets_md_cert = designation in gets_md_cert_list
 
         #                            0 0 - normal
@@ -1767,7 +1819,7 @@ class CertificateGen(object):
         styleDroidSerif = ParagraphStyle(name="droidserif", leading=10, fontName='DroidSerif', allowWidows=0)
 
         # This file is overlaid on the template certificate
-        overlay_pdf_buffer = StringIO.StringIO()
+        overlay_pdf_buffer = io.BytesIO()
         c = canvas.Canvas(overlay_pdf_buffer, pagesize=landscape(letter))
 
         def draw_centered_text(text, style, height):
@@ -1814,7 +1866,7 @@ class CertificateGen(object):
         style = styleDroidSerif
         style.alignment = TA_CENTER
         style.fontSize = 28
-        draw_centered_text(u"<b>{0}</b>".format(self.long_course.decode('utf-8')), style, 119)
+        draw_centered_text(u"<b>{0}</b>".format(self.long_course), style, 119)
 
         # Issued on date...
         style.fontSize = 26
@@ -1831,11 +1883,11 @@ class CertificateGen(object):
         if credit_info:
             if gets_md_cert:
                 paragraph_string = u"and is awarded {credit_info}".format(
-                    credit_info=credit_info.decode('utf-8'),
+                    credit_info=credit_info,
                 )
             else:
                 paragraph_string = u"The activity was designated for {credit_info}".format(
-                    credit_info=credit_info.decode('utf-8'),
+                    credit_info=credit_info,
                 )
             draw_centered_text(paragraph_string, style, 80)
 
@@ -1855,20 +1907,20 @@ class CertificateGen(object):
         c.save()
 
         # Merge the overlay with the template, then write it to file
-        overlay = PdfFileReader(overlay_pdf_buffer)
+        overlay = PdfReader(overlay_pdf_buffer)
 
         # We render the final certificate by merging several rendered pages.
         # It's fastest if the bottom layer is a blank page loaded from RAM
-        final_certificate = copy.copy(BLANK_PDFS['landscape-letter']).getPage(0)
-        final_certificate.mergePage(self.template_pdf.getPage(0))
-        final_certificate.mergePage(overlay.getPage(0))
+        final_certificate = copy.copy(BLANK_PDFS['landscape-letter']).pages[0]
+        final_certificate.merge_page(self.template_pdf.pages[0])
+        final_certificate.merge_page(overlay.pages[0])
 
-        output = PdfFileWriter()
-        output.addPage(final_certificate)
-        with file(filename, "wb") as ostream:
+        output = PdfWriter()
+        output.add_page(final_certificate)
+        with open(filename, "wb") as ostream:
             output.write(ostream)
 
-        return (download_uuid, 'No Verification', download_url)
+        return (download_uuid, 'No Verification', download_url, None)
 
     def _generate_v3_dynamic_certificate(
         self,
@@ -1879,6 +1931,7 @@ class CertificateGen(object):
         grade=None,
         designation=None,
         generate_date=None,
+        employee_id=None,
     ):
         """Generate a PDF certificate, signature and html files for validation.
 
@@ -1927,7 +1980,7 @@ class CertificateGen(object):
         filename = os.path.join(download_dir, download_uuid, filename)
 
         # This file is overlaid on the template certificate
-        overlay_pdf_buffer = StringIO.StringIO()
+        overlay_pdf_buffer = io.BytesIO()
         PAGE = canvas.Canvas(overlay_pdf_buffer, pagesize=landscape(A4))
 
         WIDTH, HEIGHT = landscape(A4)  # Width and Height of landscape canvas (in points)
@@ -2024,7 +2077,7 @@ class CertificateGen(object):
         paragraph.drawOn(PAGE, (WIDTH - GUTTER_WIDTH - max_width), (HEIGHT - DATE_INDENT_TOP))
 
         # SECTION: Student name
-        student_name_string = u"<b>{0}</b>".format(student_name.decode('utf-8'))
+        student_name_string = u"<b>{0}</b>".format(student_name)
         (fonttag, fontfile, name_style) = font_for_string(fontlist_with_style(style_big_name_text), student_name_string)
 
         maxFontSize = 42      # good default name text size (in points)
@@ -2064,7 +2117,7 @@ class CertificateGen(object):
         paragraph.drawOn(PAGE, GUTTER_WIDTH, yOffset)
 
         # SECTION: Course Title
-        course_name_string = self.long_course.decode('utf-8')
+        course_name_string = self.long_course
         course_title = u"<b>{0}</b>".format(course_name_string)
 
         (fonttag, fontfile, course_style) = font_for_string(fontlist_with_style(style_big_course_text), course_title)
@@ -2153,20 +2206,20 @@ class CertificateGen(object):
         PAGE.save()
 
         # Merge the overlay with the template, then write it to file
-        output = PdfFileWriter()
-        overlay = PdfFileReader(overlay_pdf_buffer)
+        output = PdfWriter()
+        overlay = PdfReader(overlay_pdf_buffer)
 
         # We render the final certificate by merging several rendered pages.
         # It is fastest if the bottom layer is blank and loaded from memory
-        final_certificate = copy.copy(BLANK_PDFS['landscape-A4']).getPage(0)
-        final_certificate.mergePage(self.template_pdf.getPage(0))
-        final_certificate.mergePage(overlay.getPage(0))
+        final_certificate = copy.copy(BLANK_PDFS['landscape-A4']).pages[0]
+        final_certificate.merge_page(self.template_pdf.pages[0])
+        final_certificate.merge_page(overlay.pages[0])
 
-        output.addPage(final_certificate)
+        output.add_page(final_certificate)
 
         self._ensure_dir(filename)
 
-        outputStream = file(filename, "wb")
+        outputStream = open(filename, "wb")
         output.write(outputStream)
         outputStream.close()
 
@@ -2181,7 +2234,7 @@ class CertificateGen(object):
                 download_url,
             )
 
-        return (download_uuid, verify_uuid, download_url)
+        return (download_uuid, verify_uuid, download_url, None)
 
 
 def retry(times):
@@ -2217,7 +2270,6 @@ class CertificateExport(object):
         )
         self.zip_file_name = None
         self.s3_conn = None
-        self.s3_bucket = None
 
     def __enter__(self):
         return self
@@ -2249,8 +2301,8 @@ class CertificateExport(object):
             ).replace(':', '-')
         )
         self.ensure_dir(self.zip_file_name)
-        self.s3_conn = boto.connect_s3(settings.CERT_AWS_ID, settings.CERT_AWS_KEY)
-        self.s3_bucket = self.s3_conn.get_bucket(BUCKET)
+        self.s3_conn = _s3_client()
+        self.s3_conn.head_bucket(Bucket=BUCKET)
 
     def compress_s3_PDFs(self):
         try:
@@ -2259,15 +2311,18 @@ class CertificateExport(object):
             for cert_path in self.s3_certs_files:
                 s3_cert_path = os.path.join(S3_CERT_PATH, cert_path)
 
-                key = self.s3_bucket.get_key(s3_cert_path)
                 local_file_path = os.path.join(self.zip_file_folder, os.path.basename(s3_cert_path))
 
-                if key is None:
-                    log.error('File not found in S3 Bucket: {}'.format(s3_cert_path))
-                    continue
+                try:
+                    self.s3_conn.head_object(Bucket=BUCKET, Key=s3_cert_path)
+                except ClientError as exc:
+                    if exc.response.get('Error', {}).get('Code') in ('404', 'NoSuchKey'):
+                        log.error('File not found in S3 Bucket: {}'.format(s3_cert_path))
+                        continue
+                    raise
 
                 log.info('[INFO] Downloading {} to {}...'.format(s3_cert_path, local_file_path))
-                key.get_contents_to_filename(local_file_path)
+                self.s3_conn.download_file(BUCKET, s3_cert_path, local_file_path)
                 downloaded_files.append(local_file_path)
 
             with zipfile.ZipFile(self.zip_file_name, 'w') as zip_handle:
@@ -2284,15 +2339,17 @@ class CertificateExport(object):
         try:
             dest_path = os.path.relpath(self.zip_file_name, start=self.dir_prefix)
 
-            key = Key(self.s3_bucket, name=dest_path)
-            key.set_contents_from_filename(self.zip_file_name, policy='public-read')
+            self.s3_conn.upload_file(
+                self.zip_file_name, BUCKET, dest_path,
+                ExtraArgs={'ACL': 'public-read'},
+            )
 
         except:
             raise
         else:
             log.info('uploaded {} to {}'.format(self.zip_file_name, dest_path))
 
-        return '{base_url}/{file}'.format(base_url=settings.CERT_DOWNLOAD_URL, file=urllib.quote(dest_path))
+        return '{base_url}/{file}'.format(base_url=settings.CERT_DOWNLOAD_URL, file=urllib.parse.quote(dest_path))
 
     def create_and_upload(self):
         self.initialize_s3_handles()
