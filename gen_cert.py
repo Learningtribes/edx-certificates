@@ -13,7 +13,7 @@ import uuid
 from functools import reduce
 import unicodedata
 import zipfile
-import fitz
+import pymupdf as fitz
 
 from reportlab.platypus import Paragraph
 from pypdf import PdfReader, PdfWriter
