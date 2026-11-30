@@ -20,8 +20,7 @@ PyYAML==6.0.3
 reportlab==4.4.4
 requests==2.33.1
 
-# GnuPG support. Kept at 1.4.0 deliberately: this is the release that talks to the
-# GnuPG 1.x keyring the certificate service still uses, and its keyword is `homedir`.
-# It does NOT understand GnuPG 2.5 status output - see the note in the migration plan
-# before changing either side of that pairing.
-gnupg==1.4.0
+# GnuPG support. The dist name is `python-gnupg`; it imports as `gnupg`. This is the
+# maintained release: the older `gnupg` 1.4.0 cannot parse GnuPG 2.5 status output at
+# all, and a GnuPG 2.2 keyring is what the target image actually ships.
+python-gnupg==0.5.7

@@ -1353,24 +1353,34 @@ class CertificateGen(object):
         signature_filename = os.path.basename(filename) + ".sig"
         signature_filename = os.path.join(output_dir, verify_uuid, signature_filename)
         self._ensure_dir(signature_filename)
-        gpg = gnupg.GPG(homedir=settings.CERT_GPG_DIR)
+        gpg = gnupg.GPG(gnupghome=settings.CERT_GPG_DIR)
 
-        # ``filename`` points at a PDF: text mode would decode the bytes and
-        # blow up on the first non-UTF-8 sequence.
+        # ``filename`` points at a PDF: text mode would decode the bytes and blow up
+        # on the first non-UTF-8 sequence. python-gnupg wants the bytes themselves.
         with open(filename, 'rb') as f:
             signed = gpg.sign(
-                data=f, default_key=CERT_KEY_ID, clearsign=False, detach=True,
+                message=f.read(), keyid=CERT_KEY_ID, clearsign=False, detach=True,
             )
 
-        # GnuPG reports some failures through status only, with no exception and
-        # empty output: a read-only keyring or an unusable key produced a
-        # zero-byte .sig, which then shipped as a "successful" verification file
-        # and left every verification link unusable. Fail here instead.
+        # GnuPG reports some failures through status only, with no exception and empty
+        # output: a read-only keyring produced a zero-byte .sig, which then shipped as
+        # a "successful" verification file and left every verification link unusable.
         if not signed or not signed.data:
             raise CertificateGenerationError(
                 'GnuPG returned no signature for {0} using key {1} ({2})'.format(
                     filename, CERT_KEY_ID,
                     getattr(signed, 'status', None) or 'no status reported',
+                )
+            )
+
+        # A wrong CERT_KEY_ID is not reported either: when ``--default-key`` cannot be
+        # honoured GnuPG signs with the agent's default secret key and hands back a
+        # valid signature from the wrong key. The fingerprint is the only visible
+        # difference, so compare it rather than trusting the request.
+        if not (signed.fingerprint or '').upper().endswith(CERT_KEY_ID.upper()):
+            raise CertificateGenerationError(
+                'GnuPG signed {0} with key {1}, not the configured {2}'.format(
+                    filename, signed.fingerprint or 'an unidentified key', CERT_KEY_ID,
                 )
             )
 

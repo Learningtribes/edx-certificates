@@ -55,13 +55,15 @@ def _signing_ready():
     if not settings.CERT_KEY_ID:
         return True  # signing is switched off, so nothing is needed
     try:
-        gpg = gnupg.GPG(homedir=settings.CERT_GPG_DIR)
+        gpg = gnupg.GPG(gnupghome=settings.CERT_GPG_DIR)
         secret_keys = gpg.list_keys(True)
-    except RuntimeError:
+    except (OSError, RuntimeError, ValueError):
+        # python-gnupg raises RuntimeError when no gpg binary can be used and
+        # ValueError when CERT_GPG_DIR is not a keyring directory at all.
         return False
     return any(
-        key.get('fingerprint', '').endswith(settings.CERT_KEY_ID)
-        or key.get('keyid', '') == settings.CERT_KEY_ID
+        key.get('fingerprint', '').upper().endswith(settings.CERT_KEY_ID.upper())
+        or key.get('keyid', '').upper() == settings.CERT_KEY_ID.upper()
         for key in secret_keys
     )
 
@@ -127,11 +129,16 @@ def test_cert_gen(signing):
             assert os.path.getsize(sig) > 0, 'empty signature at {}'.format(sig)
             assert {os.path.basename(sig), 'valid.html', 'verify.html'} <= set(os.listdir(verify_dir))
 
-            gpg = gnupg.GPG(homedir=settings.CERT_GPG_DIR)
-            with open(pdf, 'rb') as handle:
-                verified = gpg.verify_file(handle, sig)
+            # verify_file(signature, signed_data): the signature comes first. Passing
+            # them the other way round makes gpg look for a signature inside the PDF
+            # and report 'signature expected but not found'.
+            gpg = gnupg.GPG(gnupghome=settings.CERT_GPG_DIR)
+            with open(sig, 'rb') as sig_handle:
+                verified = gpg.verify_file(sig_handle, pdf)
             assert verified is not None, 'signature could not be read'
             assert verified.valid, 'signature did not verify: {}'.format(verified.status)
+            assert (verified.fingerprint or '').upper().endswith(settings.CERT_KEY_ID.upper()), \
+                'signed by {}, not {}'.format(verified.fingerprint, settings.CERT_KEY_ID)
         finally:
             if os.path.exists(tmpdir):
                 shutil.rmtree(tmpdir)
@@ -219,3 +226,40 @@ def test_cert_upload():
     with urllib.request.urlopen(download_url) as response:
         body = response.read()
     assert body.startswith(b'%PDF'), 'downloaded object is not a PDF'
+
+
+def test_wrong_signing_key_is_rejected(monkeypatch, tmp_path):
+    """A signature made by a key other than CERT_KEY_ID must fail.
+
+    GnuPG does not treat an unsatisfiable ``--default-key`` as an error: it signs with
+    the agent's default secret key instead and returns a valid signature. Comparing the
+    requested key id with the result is the only way to notice.
+    """
+    class _WrongKeySignature:
+        data = b'-----BEGIN PGP SIGNATURE-----\n'
+        status = 'signature created'
+        fingerprint = 'AAAABBBBCCCCDDDDEEEEFFFF0000111122223333'
+
+    class _WrongKeyGPG:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def sign(self, **kwargs):
+            return _WrongKeySignature()
+
+    monkeypatch.setattr(gen_cert.gnupg, 'GPG', _WrongKeyGPG)
+    monkeypatch.setattr(gen_cert, 'CERT_KEY_ID', 'DEADBEEF')
+
+    pdf_path = tmp_path / 'certificate.pdf'
+    pdf_path.write_bytes(b'%PDF-1.4\n')
+
+    cert = CertificateGen(_course_ids()[0])
+    with pytest.raises(CertificateGenerationError) as excinfo:
+        cert._generate_verification_page(
+            name='John Smith',
+            filename=str(pdf_path),
+            output_dir=str(tmp_path / 'out'),
+            verify_uuid='verify-uuid',
+            download_url='https://example.com/certificate.pdf',
+        )
+    assert 'not the configured' in str(excinfo.value)
