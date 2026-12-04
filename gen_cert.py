@@ -2263,10 +2263,23 @@ def retry(times):
 
 
 class CertificateExport(object):
-    """ 1) Download PDFs to `/tmp/...` folder from S3.
-        2) Zip PDFs to `/tmp/...`.
-        3) Upload new created zip file to S3.
+    """ 1) Collect the certificate PDFs into `/tmp/...`.
+        2) Zip them to `/tmp/...`.
+        3) Publish the zip where learners can download it.
         4) Clean local tmp files.
+
+    Two sources and two destinations, mirroring `CertificateGen`:
+
+      * sources: S3 when ``S3_UPLOAD`` is set, otherwise ``CERT_WEB_ROOT``. Both store the
+        same layout, ``downloads/<uuid>/<file>.pdf``, because the platform derives the path
+        it sends here from ``GeneratedCertificate.download_url``, which is built from
+        ``CERT_DOWNLOAD_URL`` — a host, not a bucket.
+      * destination: S3 when ``S3_UPLOAD`` is set, and/or ``CERT_WEB_ROOT`` when
+        ``COPY_TO_WEB_ROOT`` is set, reproducing the pair of flags `CertificateGen` honours.
+
+    Before this, the class hard-required S3 for both reading and writing, so a deployment
+    that runs without a bucket (``S3_UPLOAD=False``) could not export at all, even though the
+    same deployment had written every individual certificate to its web root successfully.
     """
     def __init__(self, course_id, s3_certs_files, cleanup=True):
         self.ensure_dir(TMP_GEN_DIR)
@@ -2311,29 +2324,54 @@ class CertificateExport(object):
             ).replace(':', '-')
         )
         self.ensure_dir(self.zip_file_name)
-        self.s3_conn = _s3_client()
-        self.s3_conn.head_bucket(Bucket=BUCKET)
+        if settings.S3_UPLOAD:
+            self.s3_conn = _s3_client()
+            self.s3_conn.head_bucket(Bucket=BUCKET)
+
+    def _local_cert_path(self, cert_path):
+        """Absolute path of a certificate PDF inside the web root.
+
+        ``cert_path`` arrives as ``<uuid>/<file>.pdf`` — the platform strips everything up to
+        and including ``downloads/`` off ``download_url``. `CertificateGen` publishes to
+        ``CERT_WEB_ROOT/downloads/<uuid>/<file>.pdf`` for the same certificate, so the join
+        below lands on the file it already wrote.
+        """
+        return os.path.join(settings.CERT_WEB_ROOT, S3_CERT_PATH, cert_path)
+
+    def _collect_cert_path(self, cert_path, local_file_path):
+        """Put one certificate PDF at ``local_file_path``. Returns True when it was found."""
+        if settings.S3_UPLOAD:
+            s3_cert_path = os.path.join(S3_CERT_PATH, cert_path)
+            try:
+                self.s3_conn.head_object(Bucket=BUCKET, Key=s3_cert_path)
+            except ClientError as exc:
+                if exc.response.get('Error', {}).get('Code') in ('404', 'NoSuchKey'):
+                    log.error('File not found in S3 Bucket: {}'.format(s3_cert_path))
+                    return False
+                raise
+
+            log.info('[INFO] Downloading {} to {}...'.format(s3_cert_path, local_file_path))
+            self.s3_conn.download_file(BUCKET, s3_cert_path, local_file_path)
+            return True
+
+        source = self._local_cert_path(cert_path)
+        if not os.path.isfile(source):
+            log.error('File not found in web root: {}'.format(source))
+            return False
+
+        log.info('[INFO] Copying {} to {}...'.format(source, local_file_path))
+        shutil.copy(source, local_file_path)
+        return True
 
     def compress_s3_PDFs(self):
         try:
             downloaded_files = []
 
             for cert_path in self.s3_certs_files:
-                s3_cert_path = os.path.join(S3_CERT_PATH, cert_path)
+                local_file_path = os.path.join(self.zip_file_folder, os.path.basename(cert_path))
 
-                local_file_path = os.path.join(self.zip_file_folder, os.path.basename(s3_cert_path))
-
-                try:
-                    self.s3_conn.head_object(Bucket=BUCKET, Key=s3_cert_path)
-                except ClientError as exc:
-                    if exc.response.get('Error', {}).get('Code') in ('404', 'NoSuchKey'):
-                        log.error('File not found in S3 Bucket: {}'.format(s3_cert_path))
-                        continue
-                    raise
-
-                log.info('[INFO] Downloading {} to {}...'.format(s3_cert_path, local_file_path))
-                self.s3_conn.download_file(BUCKET, s3_cert_path, local_file_path)
-                downloaded_files.append(local_file_path)
+                if self._collect_cert_path(cert_path, local_file_path):
+                    downloaded_files.append(local_file_path)
 
             with zipfile.ZipFile(self.zip_file_name, 'w') as zip_handle:
                 for _s3_file in downloaded_files:
@@ -2349,15 +2387,23 @@ class CertificateExport(object):
         try:
             dest_path = os.path.relpath(self.zip_file_name, start=self.dir_prefix)
 
-            self.s3_conn.upload_file(
-                self.zip_file_name, BUCKET, dest_path,
-                ExtraArgs={'ACL': 'public-read'},
-            )
+            if settings.S3_UPLOAD:
+                self.s3_conn.upload_file(
+                    self.zip_file_name, BUCKET, dest_path,
+                    ExtraArgs={'ACL': 'public-read'},
+                )
+                log.info('uploaded {} to {}'.format(self.zip_file_name, dest_path))
+
+            if settings.COPY_TO_WEB_ROOT:
+                publish_dest = os.path.join(settings.CERT_WEB_ROOT, dest_path)
+                publish_dir = os.path.dirname(publish_dest)
+                if not os.path.exists(publish_dir):
+                    os.makedirs(publish_dir)
+                shutil.copy(self.zip_file_name, publish_dest)
+                log.info('published {} to {}'.format(self.zip_file_name, publish_dest))
 
         except:
             raise
-        else:
-            log.info('uploaded {} to {}'.format(self.zip_file_name, dest_path))
 
         return '{base_url}/{file}'.format(base_url=settings.CERT_DOWNLOAD_URL, file=urllib.parse.quote(dest_path))
 
