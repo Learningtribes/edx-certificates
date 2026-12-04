@@ -52,7 +52,7 @@ def main():
                                 settings.QUEUE_AUTH_USER,
                                 settings.QUEUE_AUTH_PASS,
                                 settings.QUEUE_USER, settings.QUEUE_PASS)
-    last_course = None  # The last course_id we generated for
+    last_cert_key = None  # The submission values the cached CertificateGen was built from
     cert = None  # A CertificateGen instance for a particular course
 
     while True:
@@ -125,20 +125,23 @@ def main():
                 designation = xqueue_body.get('designation', None)
                 score = xqueue_body.get('score', 0)
                 pdf_info = xqueue_body.get('pdf_info', None)
-                if last_course != course_id or \
-                        cert.long_course != course_name.encode('utf-8') or \
-                        cert.pdf_info != pdf_info:
+                # CertificateGen stores all of these on the instance and only reads them at construction
+                # time, so reusing a cached object is only correct when every one of them matches. The
+                # earlier key left out the template and the example flag, so a learner certificate could
+                # inherit an example certificate's PNG rendering, and whichever kind arrived first decided
+                # the template for the whole course.
+                if last_cert_key != (course_id, template_pdf, course_name, pdf_info, is_example_certificate):
                     log.info("creating a new cert object")
                     cert = CertificateGen(
                         course_id,
                         template_pdf,
                         aws_id=args.aws_id,
                         aws_key=args.aws_key,
-                        long_course=course_name.encode('utf-8'),
+                        long_course=course_name,
                         pdf_info=pdf_info,
                         is_example_certificate=is_example_certificate
                     )
-                    last_course = course_id
+                    last_cert_key = (course_id, template_pdf, course_name, pdf_info, is_example_certificate)
                 if action in ['remove', 'regen']:
                     cert.delete_certificate(xqueue_body['delete_download_uuid'],
                                             xqueue_body['delete_verify_uuid'])
@@ -156,17 +159,17 @@ def main():
                 log.info(
                     "Generating certificate for {username} ({name}), "
                     "in {course_id}, with grade {grade}".format(
-                        username=username.encode('utf-8'),
-                        name=name.encode('utf-8'),
-                        course_id=course_id.encode('utf-8'),
+                        username=username,
+                        name=name,
+                        course_id=course_id,
                         grade=grade,
                     )
                 )
                 (download_uuid,
                  verify_uuid,
                  download_url,
-                 png_url) = cert.create_and_upload(name.encode('utf-8'),
-                                                        username.encode('utf-8'),
+                 png_url) = cert.create_and_upload(name,
+                                                        username,
                                                         employee_id,
                                                         grade=grade,
                                                         designation=designation,
@@ -192,7 +195,7 @@ def main():
                     "({username} {course_id}) "
                     "{exception_type}: {exception}: "
                     "{file_name}:{line_number}".format(
-                        username=username.encode('utf-8'),
+                        username=username,
                         course_id=course_id,
                         exception_type=exc_type,
                         exception=e,
