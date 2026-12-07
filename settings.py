@@ -143,11 +143,23 @@ if os.path.isfile(ENV_ROOT / "env.json"):
 # The derivation runs *after* auth.json is read below, because CERT_AWS_ENDPOINT and CERT_BUCKET
 # both come from there. Placing it before would always see their defaults and derive a
 # virtual-host URL for a local endpoint.
-def _derived_s3_url(scheme):
-    """Virtual-host-style URL for the bucket, or None when that shape does not apply."""
-    if not CERT_BUCKET or CERT_AWS_ENDPOINT:
+_UNSET = object()
+
+
+def _derived_s3_url(scheme, bucket=_UNSET, endpoint=_UNSET):
+    """Virtual-host-style URL for the bucket, or None when that shape does not apply.
+
+    `endpoint=None` means "real AWS", which is a meaningful value, so the parameters default to a
+    private sentinel rather than to None. Passing None for `endpoint` asks for the real-AWS shape;
+    omitting it reads the module setting.
+    """
+    if bucket is _UNSET:
+        bucket = CERT_BUCKET
+    if endpoint is _UNSET:
+        endpoint = CERT_AWS_ENDPOINT
+    if not bucket or endpoint:
         return None
-    return '{0}://{1}.s3.amazonaws.com'.format(scheme, CERT_BUCKET)
+    return '{0}://{1}.s3.amazonaws.com'.format(scheme, bucket)
 
 
 DEFAULT_ORG = "Some Institution"
@@ -168,14 +180,30 @@ if os.path.isfile(ENV_ROOT / "auth.json"):
 
 
 # Only now are CERT_BUCKET and CERT_AWS_ENDPOINT known, so this is where the URL shape is decided.
-# An explicit CERT_DOWNLOAD_URL from either file always wins; the derivation is a fallback for the
-# common case of a real bucket with no override.
+#
+# Precedence is **derivation first**, because that is what Python 2.7 actually did: both `CERT_URL`
+# and `CERT_DOWNLOAD_URL` there are `'<scheme>://<bucket>.s3.amazonaws.com' if CERT_BUCKET and
+# S3_UPLOAD else <configured>` -- the derived value replaces a configured one unconditionally. That is
+# also why the APAC `env.json`, which carries a stale `http://localhost:18090` for all three, still
+# publishes correct download links: the stale value never reached the output.
+#
+# `CERT_VERIFY_URL` was the one written the other way round (`configured or derived`), so it was the
+# only value that leaked its stale configured URL into the artefact -- and it is the one printed into
+# the PDF body and into `valid.html`, the link a reader clicks to check a certificate. Writing all
+# three the same way fixes that without touching the other two: the derived value is identical in both
+# spellings whenever the bucket is set and the endpoint is real AWS, which is the production
+# arrangement.
+#
+# A consequence to state plainly: a configured URL does not take effect. That is unchanged behaviour
+# (under 2.7 the first two were already overridden, and `CERT_VERIFY_URL` produced a broken link), but
+# it does mean a CDN or custom hostname needs a code change rather than a setting. Recorded rather
+# than fixed here, because a third precedence rule is a larger decision than this port.
 CERT_URL = _derived_s3_url('http') or CERT_URL
 # This is the base URL that will be displayed to the user in the dashboard
 # It's different than CERT_URL because because CERT_URL will not have a valid
 # SSL certificate. # FIXME: confirm whether this is true
 CERT_DOWNLOAD_URL = _derived_s3_url('https') or CERT_DOWNLOAD_URL
-CERT_VERIFY_URL = CERT_VERIFY_URL or 'http://{}.s3.amazonaws.com'.format(CERT_BUCKET)
+CERT_VERIFY_URL = _derived_s3_url('http') or CERT_VERIFY_URL
 
 
 # Use the custom CERT_PRIVATE_DIR for paths to the
