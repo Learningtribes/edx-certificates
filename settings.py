@@ -139,19 +139,16 @@ if os.path.isfile(ENV_ROOT / "env.json"):
 #
 # A path-style endpoint cannot be expressed as '<bucket>.s3.amazonaws.com', so a deployment that
 # sets one must configure CERT_DOWNLOAD_URL explicitly. devstack does.
+#
+# The derivation runs *after* auth.json is read below, because CERT_AWS_ENDPOINT and CERT_BUCKET
+# both come from there. Placing it before would always see their defaults and derive a
+# virtual-host URL for a local endpoint.
 def _derived_s3_url(scheme):
     """Virtual-host-style URL for the bucket, or None when that shape does not apply."""
     if not CERT_BUCKET or CERT_AWS_ENDPOINT:
         return None
     return '{0}://{1}.s3.amazonaws.com'.format(scheme, CERT_BUCKET)
 
-
-CERT_URL = _derived_s3_url('http') or CERT_URL
-# This is the base URL that will be displayed to the user in the dashboard
-# It's different than CERT_URL because because CERT_URL will not have a valid
-# SSL certificate. # FIXME: confirm whether this is true
-CERT_DOWNLOAD_URL = _derived_s3_url('https') or CERT_DOWNLOAD_URL
-CERT_VERIFY_URL = CERT_VERIFY_URL or 'http://{}.s3.amazonaws.com'.format(CERT_BUCKET)
 
 DEFAULT_ORG = "Some Institution"
 
@@ -168,6 +165,17 @@ if os.path.isfile(ENV_ROOT / "auth.json"):
     CERT_AWS_ENDPOINT = ENV_TOKENS.get('CERT_AWS_ENDPOINT', CERT_AWS_ENDPOINT)
     CERT_TEMPLATE_DIR = ENV_TOKENS.get('CERT_TEMPLATE_DIR', CERT_TEMPLATE_DIR)
     DEFAULT_ORG = ENV_TOKENS.get('DEFAULT_ORG', DEFAULT_ORG)
+
+
+# Only now are CERT_BUCKET and CERT_AWS_ENDPOINT known, so this is where the URL shape is decided.
+# An explicit CERT_DOWNLOAD_URL from either file always wins; the derivation is a fallback for the
+# common case of a real bucket with no override.
+CERT_URL = _derived_s3_url('http') or CERT_URL
+# This is the base URL that will be displayed to the user in the dashboard
+# It's different than CERT_URL because because CERT_URL will not have a valid
+# SSL certificate. # FIXME: confirm whether this is true
+CERT_DOWNLOAD_URL = _derived_s3_url('https') or CERT_DOWNLOAD_URL
+CERT_VERIFY_URL = CERT_VERIFY_URL or 'http://{}.s3.amazonaws.com'.format(CERT_BUCKET)
 
 
 # Use the custom CERT_PRIVATE_DIR for paths to the

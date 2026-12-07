@@ -213,7 +213,7 @@ def test_empty_signature_is_rejected(monkeypatch, tmp_path):
 
 
 def test_cert_upload():
-    """Here -> S3 -> HTTP round trip. Requires real credentials."""
+    """Here -> S3 -> HTTP round trip. Requires a reachable S3 endpoint."""
     if not settings.CERT_AWS_ID or not settings.CERT_AWS_KEY:
         pytest.skip('CERT_AWS_ID / CERT_AWS_KEY not configured; no S3 round trip to test')
 
@@ -223,7 +223,21 @@ def test_cert_upload():
     download_uuid, verify_uuid, download_url, png_url = _generate(cert, 'John Smith')
     assert download_url, 'upload returned no URL'
 
-    with urllib.request.urlopen(download_url) as response:
+    # CERT_DOWNLOAD_URL is the URL a browser uses, so a devstack points it at the host port. Inside
+    # the container that host is unreachable — the endpoint is reached as `localstack:4566` — so a
+    # local-endpoint deployment is fetched from the service named in CERT_AWS_ENDPOINT.
+    fetch_url = download_url
+    endpoint = getattr(settings, 'CERT_AWS_ENDPOINT', None)
+    if endpoint:
+        from urllib.parse import urlsplit
+        download_parts = urlsplit(download_url)
+        endpoint_parts = urlsplit(endpoint)
+        fetch_url = download_url.replace(
+            '{0}://{1}'.format(download_parts.scheme, download_parts.netloc),
+            '{0}://{1}'.format(endpoint_parts.scheme, endpoint_parts.netloc),
+        )
+
+    with urllib.request.urlopen(fetch_url) as response:
         body = response.read()
     assert body.startswith(b'%PDF'), 'downloaded object is not a PDF'
 
