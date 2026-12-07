@@ -337,9 +337,8 @@ class CertificateGen(object):
         name,
         username,
         employee_id,
-        upload=settings.S3_UPLOAD,
+        upload=True,
         cleanup=True,
-        copy_to_webroot=settings.COPY_TO_WEB_ROOT,
         cert_web_root=settings.CERT_WEB_ROOT,
         grade=None,
         designation=None,
@@ -351,14 +350,20 @@ class CertificateGen(object):
     ):
         """
         name - Full name that will be on the certificate
-        upload - Upload to S3 (defaults to True)
+        upload - Publish the rendered artefacts (defaults to True)
 
-        set upload to False if you do not want to upload to S3,
-        this will also keep temporary files that are created.
+        S3 is the only destination. Which S3-compatible service receives them is decided by
+        ``settings.CERT_AWS_ENDPOINT``: unset means real AWS, a URL means a local endpoint such as
+        LocalStack. There is no local web-root destination any more — that was removed when the
+        storage migration completed.
+
+        set upload to False to render only, publishing nothing. This is what the unit tests and
+        ``tools/baseline_capture_py2.py`` use: they need the PDF, not a destination, and should not
+        have to run an S3 service to check rendering.
 
         returns a tuple containing the UUIDs for download and verify, the full
-        download URL, and the preview image URL. If upload is set to False
-        download_url in the return will be None; png_url is only ever set for
+        download URL, and the preview image URL. download_url is still returned with upload=False —
+        it is assembled from settings, not from the upload — and png_url is only ever set for
         example certificates.
 
         return (download_uuid, verify_uuid, download_url, png_url)
@@ -394,8 +399,14 @@ class CertificateGen(object):
                                                                                 filename=filename,
                                                                                 designation=designation,)
 
-        # upload generated certificate and verification files to S3,
-        # or copy them to the web root. Or both.
+        # Upload the generated certificate and verification files to S3.
+        #
+        # S3 is the only destination. The local web-root copy is gone: the storage migration to S3
+        # completed in 2024 and a second sink only added a path that could silently diverge. The
+        # service that receives these files is chosen by settings.CERT_AWS_ENDPOINT, not here.
+        #
+        # upload=False skips publication entirely. That is not "store it locally instead" — nothing
+        # is stored anywhere — it exists so rendering can be exercised without an S3 service.
         my_certs_path = os.path.join(certificates_path, download_uuid)
         my_verify_path = os.path.join(verify_path, verify_uuid)
         if upload:
@@ -403,35 +414,21 @@ class CertificateGen(object):
             # boto2's get_bucket() validated existence and credentials up front;
             # head_bucket keeps that fail-fast behaviour.
             s3_conn.head_bucket(Bucket=BUCKET)
-        if upload or copy_to_webroot:
             for subtree in (my_certs_path, my_verify_path):
                 for dirpath, dirnames, filenames in os.walk(subtree):
                     for filename in filenames:
                         local_path = os.path.join(dirpath, filename)
                         dest_path = os.path.relpath(local_path, start=self.dir_prefix)
-                        publish_dest = os.path.join(cert_web_root, dest_path)
 
-                        if upload:
-                            try:
-                                s3_conn.upload_file(
-                                    local_path, BUCKET, dest_path,
-                                    ExtraArgs={'ACL': 'public-read'},
-                                )
-                            except:
-                                raise
-                            else:
-                                log.info("uploaded {local} to {s3path}".format(local=local_path, s3path=dest_path))
-
-                        if copy_to_webroot:
-                            try:
-                                dirname = os.path.dirname(publish_dest)
-                                if not os.path.exists(dirname):
-                                    os.makedirs(dirname)
-                                shutil.copy(local_path, publish_dest)
-                            except:
-                                raise
-                            else:
-                                log.info("published {local} to {web}".format(local=local_path, web=publish_dest))
+                        try:
+                            s3_conn.upload_file(
+                                local_path, BUCKET, dest_path,
+                                ExtraArgs={'ACL': 'public-read'},
+                            )
+                        except:
+                            raise
+                        else:
+                            log.info("uploaded {local} to {s3path}".format(local=local_path, s3path=dest_path))
 
         if cleanup:
             for working_dir in (certificates_path, verify_path):
@@ -2284,18 +2281,10 @@ class CertificateExport(object):
         3) Publish the zip where learners can download it.
         4) Clean local tmp files.
 
-    Two sources and two destinations, mirroring `CertificateGen`:
-
-      * sources: S3 when ``S3_UPLOAD`` is set, otherwise ``CERT_WEB_ROOT``. Both store the
-        same layout, ``downloads/<uuid>/<file>.pdf``, because the platform derives the path
-        it sends here from ``GeneratedCertificate.download_url``, which is built from
-        ``CERT_DOWNLOAD_URL`` — a host, not a bucket.
-      * destination: S3 when ``S3_UPLOAD`` is set, and/or ``CERT_WEB_ROOT`` when
-        ``COPY_TO_WEB_ROOT`` is set, reproducing the pair of flags `CertificateGen` honours.
-
-    Before this, the class hard-required S3 for both reading and writing, so a deployment
-    that runs without a bucket (``S3_UPLOAD=False``) could not export at all, even though the
-    same deployment had written every individual certificate to its web root successfully.
+    S3 is both the source and the destination. The constituent PDFs are read from
+    ``downloads/<uuid>/<file>.pdf`` in the bucket, which is the layout `CertificateGen` writes,
+    and the zip is uploaded under ``downloads/certs-zip/``. Which S3-compatible service that is
+    comes from ``settings.CERT_AWS_ENDPOINT``.
     """
     def __init__(self, course_id, s3_certs_files, cleanup=True):
         self.ensure_dir(TMP_GEN_DIR)
@@ -2340,43 +2329,26 @@ class CertificateExport(object):
             ).replace(':', '-')
         )
         self.ensure_dir(self.zip_file_name)
-        if settings.S3_UPLOAD:
-            self.s3_conn = _s3_client()
-            self.s3_conn.head_bucket(Bucket=BUCKET)
-
-    def _local_cert_path(self, cert_path):
-        """Absolute path of a certificate PDF inside the web root.
-
-        ``cert_path`` arrives as ``<uuid>/<file>.pdf`` — the platform strips everything up to
-        and including ``downloads/`` off ``download_url``. `CertificateGen` publishes to
-        ``CERT_WEB_ROOT/downloads/<uuid>/<file>.pdf`` for the same certificate, so the join
-        below lands on the file it already wrote.
-        """
-        return os.path.join(settings.CERT_WEB_ROOT, S3_CERT_PATH, cert_path)
+        self.s3_conn = _s3_client()
+        self.s3_conn.head_bucket(Bucket=BUCKET)
 
     def _collect_cert_path(self, cert_path, local_file_path):
-        """Put one certificate PDF at ``local_file_path``. Returns True when it was found."""
-        if settings.S3_UPLOAD:
-            s3_cert_path = os.path.join(S3_CERT_PATH, cert_path)
-            try:
-                self.s3_conn.head_object(Bucket=BUCKET, Key=s3_cert_path)
-            except ClientError as exc:
-                if exc.response.get('Error', {}).get('Code') in ('404', 'NoSuchKey'):
-                    log.error('File not found in S3 Bucket: {}'.format(s3_cert_path))
-                    return False
-                raise
+        """Put one certificate PDF at ``local_file_path``. Returns True when it was found.
 
-            log.info('[INFO] Downloading {} to {}...'.format(s3_cert_path, local_file_path))
-            self.s3_conn.download_file(BUCKET, s3_cert_path, local_file_path)
-            return True
+        Read from the bucket, which is where `CertificateGen` published it. There is no local
+        fallback: an export reads exactly what an upload wrote.
+        """
+        s3_cert_path = os.path.join(S3_CERT_PATH, cert_path)
+        try:
+            self.s3_conn.head_object(Bucket=BUCKET, Key=s3_cert_path)
+        except ClientError as exc:
+            if exc.response.get('Error', {}).get('Code') in ('404', 'NoSuchKey'):
+                log.error('File not found in S3 Bucket: {}'.format(s3_cert_path))
+                return False
+            raise
 
-        source = self._local_cert_path(cert_path)
-        if not os.path.isfile(source):
-            log.error('File not found in web root: {}'.format(source))
-            return False
-
-        log.info('[INFO] Copying {} to {}...'.format(source, local_file_path))
-        shutil.copy(source, local_file_path)
+        log.info('[INFO] Downloading {} to {}...'.format(s3_cert_path, local_file_path))
+        self.s3_conn.download_file(BUCKET, s3_cert_path, local_file_path)
         return True
 
     def compress_s3_PDFs(self):
@@ -2403,20 +2375,11 @@ class CertificateExport(object):
         try:
             dest_path = os.path.relpath(self.zip_file_name, start=self.dir_prefix)
 
-            if settings.S3_UPLOAD:
-                self.s3_conn.upload_file(
-                    self.zip_file_name, BUCKET, dest_path,
-                    ExtraArgs={'ACL': 'public-read'},
-                )
-                log.info('uploaded {} to {}'.format(self.zip_file_name, dest_path))
-
-            if settings.COPY_TO_WEB_ROOT:
-                publish_dest = os.path.join(settings.CERT_WEB_ROOT, dest_path)
-                publish_dir = os.path.dirname(publish_dest)
-                if not os.path.exists(publish_dir):
-                    os.makedirs(publish_dir)
-                shutil.copy(self.zip_file_name, publish_dest)
-                log.info('published {} to {}'.format(self.zip_file_name, publish_dest))
+            self.s3_conn.upload_file(
+                self.zip_file_name, BUCKET, dest_path,
+                ExtraArgs={'ACL': 'public-read'},
+            )
+            log.info('uploaded {} to {}'.format(self.zip_file_name, dest_path))
 
         except:
             raise

@@ -76,13 +76,9 @@ CERT_BUCKET = ''
 # to be a literal inside gen_cert.py, which meant the generator could only run on a
 # host that already had the platform checkout at that exact path.
 CERT_TEMPLATE_DIR = '/edx/app/edxapp/edx-platform/lms/static/certificates'
+# Where the DFSCleaner tool looks for legacy artefacts. Certificates are no longer published here;
+# the local web-root destination was removed once the storage migration to S3 completed.
 CERT_WEB_ROOT = '/var/tmp'
-# when set to true this will copy the generated certificate
-# to the CERT_WEB_ROOT. This is not something you want to do
-# unless you are running your certificate service on a single
-# server
-COPY_TO_WEB_ROOT = False
-S3_UPLOAD = True
 S3_VERIFY_PATH = 'cert'
 
 # A knob to control what certs are called, some places have restrictions on the
@@ -117,8 +113,6 @@ if os.path.isfile(ENV_ROOT / "env.json"):
     CERT_DOWNLOAD_URL = ENV_TOKENS.get('CERT_DOWNLOAD_URL', "")
     CERT_VERIFY_URL = ENV_TOKENS.get('CERT_VERIFY_URL', "")
     CERT_WEB_ROOT = ENV_TOKENS.get('CERT_WEB_ROOT', CERT_WEB_ROOT)
-    COPY_TO_WEB_ROOT = ENV_TOKENS.get('COPY_TO_WEB_ROOT', COPY_TO_WEB_ROOT)
-    S3_UPLOAD = ENV_TOKENS.get('S3_UPLOAD', S3_UPLOAD)
     S3_VERIFY_PATH = ENV_TOKENS.get('S3_VERIFY_PATH', S3_VERIFY_PATH)
     CERTS_ARE_CALLED = ENV_TOKENS.get('CERTS_ARE_CALLED', CERTS_ARE_CALLED)
     CERTS_ARE_CALLED_PLURAL = ENV_TOKENS.get('CERTS_ARE_CALLED_PLURAL', CERTS_ARE_CALLED_PLURAL)
@@ -134,12 +128,29 @@ if os.path.isfile(ENV_ROOT / "env.json"):
                                 service_variant=os.environ.get('SERVICE_VARIANT', None))
     CERT_PRIVATE_DIR = ENV_TOKENS.get('CERT_PRIVATE_DIR', CERT_PRIVATE_DIR)
 
-# This is the base URL used for logging CERT uploads to s3
-CERT_URL = 'http://{}.s3.amazonaws.com'.format(CERT_BUCKET) if CERT_BUCKET and S3_UPLOAD else CERT_URL
+# The base URLs used to reach published certificates.
+#
+# These used to switch on S3_UPLOAD. That flag is gone: S3 is the only destination, and which
+# S3-compatible service it is comes from CERT_AWS_ENDPOINT. That single value also decides the URL
+# shape, which is why the derivation is expressed in terms of it rather than a second flag:
+#
+#   CERT_AWS_ENDPOINT = None        real AWS, virtual-host style: <bucket>.s3.amazonaws.com
+#   CERT_AWS_ENDPOINT = <url>       a local endpoint, path-style:  <url>/<bucket>/<key>
+#
+# A path-style endpoint cannot be expressed as '<bucket>.s3.amazonaws.com', so a deployment that
+# sets one must configure CERT_DOWNLOAD_URL explicitly. devstack does.
+def _derived_s3_url(scheme):
+    """Virtual-host-style URL for the bucket, or None when that shape does not apply."""
+    if not CERT_BUCKET or CERT_AWS_ENDPOINT:
+        return None
+    return '{0}://{1}.s3.amazonaws.com'.format(scheme, CERT_BUCKET)
+
+
+CERT_URL = _derived_s3_url('http') or CERT_URL
 # This is the base URL that will be displayed to the user in the dashboard
 # It's different than CERT_URL because because CERT_URL will not have a valid
 # SSL certificate. # FIXME: confirm whether this is true
-CERT_DOWNLOAD_URL = 'https://{}.s3.amazonaws.com'.format(CERT_BUCKET) if CERT_BUCKET and S3_UPLOAD else CERT_DOWNLOAD_URL
+CERT_DOWNLOAD_URL = _derived_s3_url('https') or CERT_DOWNLOAD_URL
 CERT_VERIFY_URL = CERT_VERIFY_URL or 'http://{}.s3.amazonaws.com'.format(CERT_BUCKET)
 
 DEFAULT_ORG = "Some Institution"

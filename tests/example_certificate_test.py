@@ -46,10 +46,19 @@ def _cert(is_example):
 
 
 def _render(cert, root):
-    """Render into ``root`` and return (uuid, pdf_path, png_path_or_None)."""
+    """Render into ``root`` and return (uuid, pdf_path, png_path_or_None).
+
+    `upload=False` renders without publishing, and `dir_prefix` keeps the artefacts where the
+    caller can read them. This used to lean on `copy_to_webroot=True`, which no longer exists:
+    the local web-root destination was removed once S3 became the only sink.
+    """
+    cert.dir_prefix = root
     download_uuid, verify_uuid, download_url, png_url = _generate(
         cert, 'John Smith',
-        upload=False, copy_to_webroot=True, cert_web_root=root, cleanup=True,
+        upload=False,
+        # cleanup=False: with no local destination to copy into, the rendered artefacts stay in
+        # dir_prefix, and deleting that directory before the caller reads it leaves nothing.
+        cleanup=False,
     )
     published = os.path.join(root, S3_CERT_PATH, download_uuid)
     pdfs = [f for f in os.listdir(published) if f.endswith('.pdf')]

@@ -36,11 +36,9 @@ def s3():
 
 def _gen(tmpdir, upload, **overrides):
     """Render a certificate with the S3 path under test."""
-    cert = CertificateGen('edx/Open_DemoX/edx_demo_course')
+    cert = CertificateGen('edx/Open_DemoX/edx_demo_course', dir_prefix=tmpdir)
     kwargs = dict(
         upload=upload,
-        copy_to_webroot=False,
-        cert_web_root=tmpdir,
         cleanup=True,
     )
     kwargs.update(overrides)

@@ -104,10 +104,10 @@ def test_cert_gen(signing):
     for course_id in _course_ids():
         tmpdir = tempfile.mkdtemp()
         try:
-            cert = CertificateGen(course_id)
+            cert = CertificateGen(course_id, dir_prefix=tmpdir)
             download_uuid, verify_uuid, download_url, png_url = _generate(
                 cert, 'John Smith',
-                upload=False, copy_to_webroot=True, cert_web_root=tmpdir, cleanup=True,
+                upload=False, cleanup=False,
             )
 
             assert download_uuid, 'no download uuid returned for {}'.format(course_id)
