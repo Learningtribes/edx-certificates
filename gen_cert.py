@@ -37,6 +37,7 @@ import logging.config
 import reportlab.rl_config
 import tempfile
 import boto3
+from botocore.client import Config
 from botocore.exceptions import ClientError
 from bidi.algorithm import get_display
 import arabic_reshaper
@@ -68,12 +69,27 @@ def _s3_client():
     boto2 accepted a bare key/secret pair and resolved the region itself,
     defaulting to the classic us-east-1 endpoint. boto3 refuses to guess, so
     the region is stated explicitly and stays overridable from env.json.
+
+    `CERT_AWS_ENDPOINT` exists so a development stack can point this at a local
+    S3-compatible server. It defaults to None, which is boto3's own "use the real AWS
+    endpoint" value, so production behaviour is unchanged when it is unset.
+
+    `request_checksum_calculation='when_required'` is deliberate. boto3 1.34+ adds a CRC32
+    checksum to every request by default; LocalStack 3.8 rejects that on `UploadPart` with
+    "Checksum Type mismatch occurred, expected checksum Type: null, actual checksum Type: crc32".
+    Real S3 accepts it, so the setting only matters against local endpoints, and
+    `when_required` restores the pre-1.34 behaviour for both.
     """
     return boto3.client(
         's3',
         aws_access_key_id=settings.CERT_AWS_ID or None,
         aws_secret_access_key=settings.CERT_AWS_KEY or None,
         region_name=getattr(settings, 'CERT_AWS_REGION', None) or 'us-east-1',
+        endpoint_url=getattr(settings, 'CERT_AWS_ENDPOINT', None) or None,
+        config=Config(
+            signature_version='s3v4',
+            request_checksum_calculation='when_required',
+        ),
     )
 
 

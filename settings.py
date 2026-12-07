@@ -65,6 +65,11 @@ CERT_AWS_KEY = None
 # classic us-east-1 endpoint; boto3 has no such fallback, so the default here
 # reproduces the old behaviour and env.json can override it per deployment.
 CERT_AWS_REGION = 'us-east-1'
+# Base URL of the S3 service. `None` means "the real AWS endpoint for CERT_AWS_REGION", which is
+# boto3's own default and therefore leaves production behaviour untouched. A development stack
+# points this at a local S3-compatible server, e.g. http://localstack:4566 — see
+# devstack docker/py313/README.md for the endpoint contract.
+CERT_AWS_ENDPOINT = None
 # Update this with your bucket name
 CERT_BUCKET = ''
 # Directory holding the course-wide fallback ``certificate-template.pdf``. This used
@@ -149,6 +154,7 @@ if os.path.isfile(ENV_ROOT / "auth.json"):
     CERT_AWS_KEY = ENV_TOKENS.get('CERT_AWS_KEY', CERT_AWS_KEY)
     CERT_AWS_ID = ENV_TOKENS.get('CERT_AWS_ID', CERT_AWS_ID)
     CERT_AWS_REGION = ENV_TOKENS.get('CERT_AWS_REGION', CERT_AWS_REGION)
+    CERT_AWS_ENDPOINT = ENV_TOKENS.get('CERT_AWS_ENDPOINT', CERT_AWS_ENDPOINT)
     CERT_TEMPLATE_DIR = ENV_TOKENS.get('CERT_TEMPLATE_DIR', CERT_TEMPLATE_DIR)
     DEFAULT_ORG = ENV_TOKENS.get('DEFAULT_ORG', DEFAULT_ORG)
 
