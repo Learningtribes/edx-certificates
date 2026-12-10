@@ -370,9 +370,8 @@ class CertificateGen(object):
         LocalStack. There is no local web-root destination any more — that was removed when the
         storage migration completed.
 
-        set upload to False to render only, publishing nothing. This is what the unit tests and
-        ``tools/baseline_capture_py2.py`` use: they need the PDF, not a destination, and should not
-        have to run an S3 service to check rendering.
+        set upload to False to render only, publishing nothing. This is what the unit tests use: they
+        need the PDF, not a destination, and should not have to run an S3 service to check rendering.
 
         returns a tuple containing the UUIDs for download and verify, the full
         download URL, and the preview image URL. download_url is still returned with upload=False —

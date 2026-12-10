@@ -1,45 +1,15 @@
 # Verification tools
 
-Two tools used by the Python 3.13 upgrade plan for this pipeline. They live here because both act on this
-repository's renderer: they cannot run without `gen_cert.py`, and keeping them elsewhere would let them drift
-from the code they measure.
+`pdf_baseline_compare.py` is the one tool kept here. It lives in this repository because it only acts on
+the renderer's output: it cannot run meaningfully without the PDFs `gen_cert.py` produces, and keeping it
+elsewhere would let it drift from the code it measures.
 
-The plan itself is `docs/py313/certificates-pipeline-py313-upgrade-2026-11-24.md` in
+The plan it serves is `docs/py313/certificates-pipeline-py313-upgrade-2026-11-24.md` in
 `Learningtribes/triboo-doc` (branch `py3-xqueue`).
 
 | Tool | Interpreter | Purpose |
 | --- | --- | --- |
-| `baseline_capture_py2.py` | **Python 2.7 only** | Renders the reference PDFs on the current Python 2 host, before any upgrade work |
-| `pdf_baseline_compare.py` | Python 3 | Compares those reference PDFs against the Python 3 build's output |
-
-## Why the capture must run first
-
-The reference set is the only durable record of how this renderer draws today. Once the host moves to
-Python 3 with `reportlab` 5.x, that output can no longer be reproduced on it. The comparison is the only
-thing that detects silent rendering defects — a changed glyph, a shifted word, a substituted font — because
-none of those raise an error or fail a unit test.
-
-Capture on a host whose renderer matches production. Confirm `reportlab` is 3.1.44 and that the fonts and
-blank PDFs under `template_data/` hash identically to production before trusting the result.
-
-## Capture
-
-Run from the repository root, on the Python 2 certificate host:
-
-```bash
-CERT_PRIVATE_DIR=/edx/app/certs/certificates \
-    ./venvs/certs/bin/python tools/baseline_capture_py2.py \
-        /var/tmp/baseline-py2 'course-v1:Org+Course+Run' \
-        /edx/app/edxapp/themes/<theme>/lms/static/certificates/certificate-template.pdf \
-        --pdf-info pdf_info.json
-```
-
-`<out-dir>/names.tsv` must hold `slug<TAB>full name` per line. Capture **twice**: once with `--pdf-info` and
-once without, because production uses both renderers — the learner site is database-driven, the preview site
-and every non-site issuance path use the default layout.
-
-`--no-sign` exists for smoke tests only. The production baseline keeps signing enabled, because the detached
-signature and the verification page are part of what the comparison covers.
+| `pdf_baseline_compare.py` | Python 3 | Compares Python 2 reference PDFs against the Python 3 build's output |
 
 ## Compare
 
@@ -55,3 +25,31 @@ Exit code 0 means every pair was `IDENTICAL` or `ACCEPTABLE`. Verdicts, in order
 
 Record the provenance of each capture — host, `reportlab` version, template sha256, names, issued date,
 whether `pdf_info` was used. A baseline whose inputs are unknown cannot be compared against anything.
+
+## Where the capture tool went
+
+`baseline_capture_py2.py` used to sit beside the comparison tool. It is not on this branch any more, for
+two reasons:
+
+* It is a Python 2.7 program that imports this repository's `gen_cert.py`, and `gen_cert.py` on
+  `py3-master` is the Python 3 port: `StringIO`, `PyPDF2` and the old `create_and_upload()` signature it
+  is written against are all gone. On this branch it raises `TypeError` before rendering anything, so
+  leaving it here would advertise a tool that cannot run.
+* Capturing the reference PDFs is a **Python 2 host** activity, and the upgrade plan (decision D42)
+  records it as an operations concern outside the repository deliverable, not a gate for code work or
+  merge.
+
+The tool itself is not lost. The plan pins it to a specific commit, and that commit still contains the
+working copy:
+
+```bash
+git show 33c4fb62:tools/baseline_capture_py2.py > /tmp/baseline_capture_py2.py
+```
+
+Run it with the Python 2.7 certificate host's interpreter, from a Python 2 checkout, with
+`CERT_PRIVATE_DIR=/edx/app/certs/certificates`. The procedure — what to capture, how many times, which
+mode — is §7.2 of the plan; the pinned commit is the one §7.2 names.
+
+If a Python 2 baseline is ever needed again, port that script forward rather than re-deriving it: it
+already encodes the two things that are easy to get wrong (building `CertificateGen` exactly as
+`certificate_agent.py` does, and capturing both the `pdf_info` and the default layout).
