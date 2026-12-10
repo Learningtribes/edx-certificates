@@ -1,6 +1,6 @@
 """
-    Remove unwanted files from DFS or S3 by arguments :
-        - DFS:      Local certificate folders generated before uploading to S3
+    Remove unwanted files from the web root or S3 by argument:
+        - web root: Local certificate folders generated before uploading to S3
         - AWS/S3:   .PNG files of Learner Certificate
 
     Usage:
@@ -12,6 +12,10 @@
         [INFO] Dryrun Mode=True | cleaning AWS/S3 files, Bucket Name=lt-learning-customer2-default
         Done !
 
+    `--target_type=dfs` is kept as the flag name for compatibility with existing invocations,
+    but it now cleans `settings.CERT_WEB_ROOT`, which is where the renderer publishes. The two
+    paths it used to hard-code (`/edx/var/certs/www-data/...`) predate the move to
+    `/edx/app/certs/www-data` and would have cleaned nothing.
 """
 from argparse import ArgumentParser, ArgumentTypeError
 from datetime import datetime
@@ -21,25 +25,52 @@ from sys import exit as process_terminate
 from traceback import format_exc
 import uuid
 
-import boto.s3
-from boto.s3.key import Key
+import boto3
+from botocore.client import Config
+from botocore.exceptions import ClientError
 
 import settings
 
 
-class DFSCleaner(object):
-    """Clean unwanted files in DFS ( folders: /downloads + /cert ).
-        And we can specify the `End Date` of date range in the process.
+def _s3_client():
+    """boto3 S3 client, honouring CERT_AWS_ENDPOINT so this works against a local endpoint too.
+
+    Mirrors `gen_cert._s3_client()`: the same settings, the same `request_checksum_calculation`
+    setting so a LocalStack endpoint accepts the requests, and the same default of None for the
+    endpoint so production still reaches real AWS.
     """
-    TARGET_ROOT_FOLDERS = [                 # Target folders where we want to clean
-        '/edx/var/certs/www-data/downloads',
-        '/edx/var/certs/www-data/cert'
-    ]
+    return boto3.client(
+        's3',
+        aws_access_key_id=settings.CERT_AWS_ID or None,
+        aws_secret_access_key=settings.CERT_AWS_KEY or None,
+        region_name=getattr(settings, 'CERT_AWS_REGION', None) or 'us-east-1',
+        endpoint_url=getattr(settings, 'CERT_AWS_ENDPOINT', None) or None,
+        config=Config(signature_version='s3v4', request_checksum_calculation='when_required'),
+    )
+
+
+class DFSCleaner(object):
+    """Clean unwanted files in the web root (folders: downloads + cert).
+
+    And we can specify the `End Date` of date range in the process.
+    """
+    # `settings.CERT_WEB_ROOT` is where the renderer publishes; the literal paths this class used
+    # to carry pointed at `/edx/var/certs/www-data`, which no deployment in this tree uses.
+    TARGET_SUBFOLDERS = ['downloads', 'cert']
+
+    def target_folders(self):
+        return [os.path.join(settings.CERT_WEB_ROOT, name) for name in self.TARGET_SUBFOLDERS]
 
     def run(self, dryrun, start_date):
-        print('[INFO] cleaning "DFS" files since {} in folders : {}'.format(start_date, ' + '.join(self.TARGET_ROOT_FOLDERS)))
+        target_folders = self.target_folders()
+        print('[INFO] cleaning "DFS" files since {} in folders : {}'.format(
+            start_date, ' + '.join(target_folders)))
 
-        for root_folder in self.TARGET_ROOT_FOLDERS:
+        for root_folder in target_folders:
+            if not os.path.isdir(root_folder):
+                print('[INFO] {} does not exist, skipping'.format(root_folder))
+                continue
+
             if dryrun:
                 print('[INFO] ################# Root folder {} #################'.format(root_folder))
 
@@ -53,8 +84,13 @@ class DFSCleaner(object):
                         else:
                             shutil.rmtree(resource_folder)  # Delete folder and its contents
 
+
 class S3LearnerCertPNGCleaner(object):
-    """Delete PNG files associated with `Learner certificates` on S3
+    """Delete PNG files associated with `Learner certificates` on S3.
+
+    Ported from boto2, which is no longer installed: the requirements carry boto3 only, so the
+    module could not even be imported. The boto2 pagination (`bucket.list(prefix=, marker=)`) maps
+    to `list_objects_v2`, whose continuation token is the boto2 marker's replacement.
     """
     BUCKET = settings.CERT_BUCKET
     CERT_FILE_PREFIX = 'downloads/'
@@ -63,8 +99,10 @@ class S3LearnerCertPNGCleaner(object):
 
     def __init__(self):
         print("[INFO] cleaning 'AWS/S3' learner certificates '.PNG' files in Bucket[{}]".format(self.BUCKET))
-        self.s3_conn = boto.connect_s3(settings.CERT_AWS_ID, settings.CERT_AWS_KEY)
-        self.bucket = self.s3_conn.get_bucket(self.BUCKET)
+        self.s3 = _s3_client()
+        # boto2's get_bucket() validated existence and credentials up front; head_bucket keeps that
+        # fail-fast behaviour instead of discovering the problem on the first listing.
+        self.s3.head_bucket(Bucket=self.BUCKET)
 
     @classmethod
     def is_leaner_certificate(cls, s3_uri):
@@ -90,39 +128,35 @@ class S3LearnerCertPNGCleaner(object):
         example_cert_number = 0
         unrecognized_number = 0
         removed_learner_png_number = 0
-        marker = None       # Used for pagination
+        continuation_token = None
 
         while True:
-            # List all files with the specified prefix
-            results = self.bucket.list(prefix=self.CERT_FILE_PREFIX, marker=marker)
-            last_key_name = None       # Track the last key name in the current batch
+            kwargs = {'Bucket': self.BUCKET, 'Prefix': self.CERT_FILE_PREFIX}
+            if continuation_token:
+                kwargs['ContinuationToken'] = continuation_token
+            page = self.s3.list_objects_v2(**kwargs)
 
-            for key in results:
-                png_resource_uri = key.name
-                last_key_name = key.name
+            for entry in page.get('Contents', []):
+                png_resource_uri = entry['Key']
+                if not png_resource_uri.endswith(self.CERT_FILE_SUFFIX):
+                    continue
 
-                if png_resource_uri.endswith(self.CERT_FILE_SUFFIX):                           # Only take .PNG files
-                    try:
-                        is_leaner_certificate = self.is_leaner_certificate(png_resource_uri)       # Learner Certificate Only
-
-                        if is_leaner_certificate:
-                            if dryrun:
-                                print("[INFO] DELETING Learner Certificate PNG: {} ".format(png_resource_uri.encode("utf-8")))
-                            else:
-                                self.bucket.delete_key(png_resource_uri)                            # Delete .PNG files of Learner Certificate
-                                removed_learner_png_number += 1
+                try:
+                    if self.is_leaner_certificate(png_resource_uri):
+                        if dryrun:
+                            print("[INFO] DELETING Learner Certificate PNG: {} ".format(png_resource_uri))
                         else:
-                            example_cert_number += 1                                                # Count Example Certificates Number
+                            self.s3.delete_object(Bucket=self.BUCKET, Key=png_resource_uri)
+                            removed_learner_png_number += 1
+                    else:
+                        example_cert_number += 1
+                except ValueError:
+                    print("[ERROR] Got an Unrecognized URI : {}".format(png_resource_uri))
+                    unrecognized_number += 1
 
-                    except ValueError:
-                        print("[ERROR] Got an Unrecognized URI : {}".format(s3_uri.encode("utf-8")))
-                        unrecognized_number += 1
-
-            # If no keys were processed, we're done
-            if not last_key_name:
+            if not page.get('IsTruncated'):
                 break
-            # Update the marker to the last key name
-            marker = last_key_name
+            continuation_token = page.get('NextContinuationToken')
 
         print(
             "[INFO] Example Certificate Number = {}, Unrecognized URI Number = {}, Removed Learner Certificate PNG Number = {}".format(
@@ -136,10 +170,10 @@ if __name__ == "__main__":
         def argStr2Date(arg_str):
             try:
                 return datetime.strptime(arg_str, "%Y-%m-%d")
-            except ValueError as e:
+            except ValueError:
                 raise ArgumentTypeError("Invalid datetime format: '{}'. Expected Format: 2019-12-06".format(arg_str))
 
-        parser = ArgumentParser(description="A resource ( DFS / S3 ) cleaner.")
+        parser = ArgumentParser(description="A resource ( web root / S3 ) cleaner.")
         parser.add_argument("--target_type", default="EmptyType", help="Options => dfs / s3")
         parser.add_argument("--dryrun", action="store_true", help="to log file names instead of deleting files")
         parser.add_argument("--start_date", type=argStr2Date, default=None, help="Start time in format: '2019-12-06'")

@@ -1,13 +1,37 @@
-argparse==1.2.1
-boto==2.27.0
-gnupg==1.4.0
-nose==1.2.1
-path.py==2.4.1
-pep8==1.5.7
-pyPdf2==1.23
-python-bidi==0.3.4
-PyYAML==3.11
-reportlab==3.1.44
-requests==2.3.0
-PyMuPDF==1.12.5
-git+https://github.com/edx/opaque-keys.git@1254ed4d615a428591850656f39f26509b86d30a#egg=opaque-keys
+# Runtime dependencies for the certificate renderer.
+#
+# Python 3 only. Removed with the port: `argparse` (stdlib since 3.2), `nose`
+# (imports the stdlib `imp` module, gone in 3.12), `pep8` (superseded by pycodestyle)
+# and `path.py` (renamed its `path` class to `Path` in version 7; settings.py now uses
+# the stdlib pathlib instead).
+#
+# Packages the platform also pins are held to the same version, so one deployment never
+# ends up with two copies: boto3, botocore, edx-opaque-keys, pillow, PyYAML, requests.
+# See requirements/py313-internal/runtime-public.in in the platform repo. pillow is the
+# one place this file deliberately follows the platform (12.2.0) rather than the newest
+# release, for exactly that reason.
+#
+# PyMuPDF stays on 1.x on purpose. 2.x pulls in pymupdf-layout, pymupdf4llm, numpy and
+# onnxruntime as hard dependencies to render one page to a PNG; 1.28.2 exposes the same
+# `pymupdf` module and the same `get_pixmap` with no dependencies at all. The import in
+# gen_cert.py is `import pymupdf as fitz`, which works across the whole 1.24-2.x range.
+#
+# reportlab 5.1.0 is what the layout-drift analysis in the migration plan was measured
+# against. Measured here as well: 4.4.4 and 5.1.0 render this pipeline pixel-identically
+# (0 differing pixels on a fixed-input certificate), so the pin follows the analysis.
+
+boto3==1.42.97
+botocore==1.42.97
+edx-opaque-keys==4.0.0
+pillow==12.2.0
+python-bidi==0.6.12
+pypdf==6.1.1
+PyMuPDF==1.28.2
+PyYAML==6.0.3
+reportlab==5.1.0
+requests==2.33.1
+
+# GnuPG support. The dist name is `python-gnupg`; it imports as `gnupg`. This is the
+# maintained release: the older `gnupg` 1.4.0 cannot parse GnuPG 2.5 status output at
+# all, and a GnuPG 2.2 keyring is what the target image actually ships.
+python-gnupg==0.5.7
