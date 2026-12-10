@@ -120,13 +120,31 @@ for font_file in glob('{0}/fonts/*.ttf'.format(TEMPLATE_DIR)):
     FONT_CHARACTER_TABLES[font_name] = ttf.face.charToGlyph.keys()
     pdfmetrics.registerFont(TTFont(font_name, font_file))
 
+
+def _read_pdf_bytes(path):
+    """Read a PDF into memory and close the file handle immediately."""
+    with open(path, "rb") as pdf_file:
+        return pdf_file.read()
+
+
 # These are small, so let's just load them at import time and keep them around
-# so we don't have to keep doing the file I/o
+# so we don't have to keep doing the file I/o.
+#
+# The raw bytes are cached, not a ``PdfReader``. ``PdfReader.get_page()`` flattens the
+# page tree into a per-instance ``flattened_pages`` list, and ``copy.copy()`` on a reader
+# shares that list: once a reader has been flattened, every shallow copy hands back the
+# same ``PageObject``, so ``merge_page()`` would accumulate every learner's overlay on it.
+# A fresh reader per certificate keeps each page independent.
 BLANK_PDFS = {
-    'landscape-A4': PdfReader(open("{0}/blank.pdf".format(TEMPLATE_DIR), "rb")),
-    'landscape-letter': PdfReader(open("{0}/blank-letter.pdf".format(TEMPLATE_DIR), "rb")),
-    'portrait-A4': PdfReader(open("{0}/blank-portrait-A4.pdf".format(TEMPLATE_DIR), "rb")),
+    'landscape-A4': _read_pdf_bytes("{0}/blank.pdf".format(TEMPLATE_DIR)),
+    'landscape-letter': _read_pdf_bytes("{0}/blank-letter.pdf".format(TEMPLATE_DIR)),
+    'portrait-A4': _read_pdf_bytes("{0}/blank-portrait-A4.pdf".format(TEMPLATE_DIR)),
 }
+
+
+def blank_page(kind):
+    """Return a fresh, unshared first page of one of the cached blank PDFs."""
+    return PdfReader(io.BytesIO(BLANK_PDFS[kind])).pages[0]
 
 
 def prettify_isodate(isoformat_date):
@@ -319,7 +337,7 @@ class CertificateGen(object):
         log.info(pdf_info)
         log.info("template_filename: {}".format(template_pdf_filename))
         try:
-            self.template_pdf = PdfReader(open(template_pdf_filename, "rb"))
+            self.template_pdf = PdfReader(io.BytesIO(_read_pdf_bytes(template_pdf_filename)))
         except IOError as e:
             log.critical("I/O error ({0}): {1} opening {2}".format(e.errno, e.strerror, template_pdf_filename))
             raise
@@ -335,7 +353,6 @@ class CertificateGen(object):
         employee_id,
         upload=True,
         cleanup=True,
-        cert_web_root=settings.CERT_WEB_ROOT,
         grade=None,
         designation=None,
         issued_date="Rolling",
@@ -838,16 +855,15 @@ class CertificateGen(object):
         # So that we don't have to open the template
         # several times, we open a blank pdf several times instead
         # (much faster)
-        final_certificate = copy.copy(BLANK_PDFS['landscape-A4']).pages[0]
+        final_certificate = blank_page('landscape-A4')
         final_certificate.merge_page(self.template_pdf.pages[0])
         final_certificate.merge_page(overlay.pages[0])
 
         output.add_page(final_certificate)
 
         self._ensure_dir(filename)
-        outputStream = open(filename, "wb")
-        output.write(outputStream)
-        outputStream.close()
+        with open(filename, "wb") as outputStream:
+            output.write(outputStream)
 
 
         self._generate_verification_page(
@@ -1177,7 +1193,7 @@ class CertificateGen(object):
         # several times, we open a blank pdf several times instead
         # (much faster)
 
-        final_certificate = copy.copy(BLANK_PDFS['landscape-letter']).pages[0]
+        final_certificate = blank_page('landscape-letter')
         final_certificate.merge_page(self.template_pdf.pages[0])
         final_certificate.merge_page(overlay.pages[0])
 
@@ -1185,9 +1201,8 @@ class CertificateGen(object):
 
         self._ensure_dir(filename)
 
-        outputStream = open(filename, "wb")
-        output.write(outputStream)
-        outputStream.close()
+        with open(filename, "wb") as outputStream:
+            output.write(outputStream)
 
         self._generate_verification_page(
             student_name,
@@ -1313,16 +1328,9 @@ class CertificateGen(object):
         output = PdfWriter()
         overlay = PdfReader(overlay_pdf_buffer)
 
-        # We need a page to overlay on.
-        # So that we don't have to open the template
-        # several times, we open a blank pdf several times instead
-        # (much faster)
-
-        blank_pdf = PdfReader(
-            open("{0}/blank-letter.pdf".format(TEMPLATE_DIR), "rb")
-        )
-
-        final_certificate = blank_pdf.pages[0]
+        # We need a page to overlay on. The cached blank bytes keep this independent of
+        # every other certificate and leave no file handle open.
+        final_certificate = blank_page('landscape-letter')
         final_certificate.merge_page(self.template_pdf.pages[0])
         final_certificate.merge_page(overlay.pages[0])
 
@@ -1330,9 +1338,8 @@ class CertificateGen(object):
 
         self._ensure_dir(filename)
 
-        outputStream = open(filename, "wb")
-        output.write(outputStream)
-        outputStream.close()
+        with open(filename, "wb") as outputStream:
+            output.write(outputStream)
         return (download_uuid, verify_uuid, download_url, None)
 
     def _generate_verification_page(self, name, filename, output_dir, verify_uuid, download_url):
@@ -1722,7 +1729,7 @@ class CertificateGen(object):
 
         # We render the final certificate by merging several rendered pages.
         # It is fastest if the bottom layer is blank and loaded from memory
-        final_certificate = copy.copy(BLANK_PDFS['landscape-A4']).pages[0]
+        final_certificate = blank_page('landscape-A4')
         final_certificate.merge_page(self.template_pdf.pages[0])
         final_certificate.merge_page(overlay.pages[0])
 
@@ -1730,9 +1737,8 @@ class CertificateGen(object):
 
         self._ensure_dir(filename)
 
-        outputStream = open(filename, "wb")
-        output.write(outputStream)
-        outputStream.close()
+        with open(filename, "wb") as outputStream:
+            output.write(outputStream)
 
         if verify_me_p:
             self._generate_verification_page(
@@ -1930,7 +1936,7 @@ class CertificateGen(object):
 
         # We render the final certificate by merging several rendered pages.
         # It's fastest if the bottom layer is a blank page loaded from RAM
-        final_certificate = copy.copy(BLANK_PDFS['landscape-letter']).pages[0]
+        final_certificate = blank_page('landscape-letter')
         final_certificate.merge_page(self.template_pdf.pages[0])
         final_certificate.merge_page(overlay.pages[0])
 
@@ -2230,7 +2236,7 @@ class CertificateGen(object):
 
         # We render the final certificate by merging several rendered pages.
         # It is fastest if the bottom layer is blank and loaded from memory
-        final_certificate = copy.copy(BLANK_PDFS['landscape-A4']).pages[0]
+        final_certificate = blank_page('landscape-A4')
         final_certificate.merge_page(self.template_pdf.pages[0])
         final_certificate.merge_page(overlay.pages[0])
 
@@ -2238,9 +2244,8 @@ class CertificateGen(object):
 
         self._ensure_dir(filename)
 
-        outputStream = open(filename, "wb")
-        output.write(outputStream)
-        outputStream.close()
+        with open(filename, "wb") as outputStream:
+            output.write(outputStream)
 
         # have to create the verification page seperately from the above
         # conditional because filename must have already been written.
