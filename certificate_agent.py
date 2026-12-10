@@ -142,11 +142,6 @@ def main():
                         is_example_certificate=is_example_certificate
                     )
                     last_cert_key = (course_id, template_pdf, course_name, pdf_info, is_example_certificate)
-                if action in ['remove', 'regen']:
-                    cert.delete_certificate(xqueue_body['delete_download_uuid'],
-                                            xqueue_body['delete_verify_uuid'])
-                    if action in ['remove']:
-                        continue
 
             except (TypeError, ValueError, KeyError, IOError) as e:
                 log.critical('Unable to parse queue submission ({0}) : {1}'.format(e, certdata))

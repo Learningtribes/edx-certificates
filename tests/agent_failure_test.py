@@ -80,10 +80,6 @@ class FailingRender:
 
     def __init__(self, exc):
         self.exc = exc
-        self.delete_called = False
-
-    def delete_certificate(self, *a, **k):
-        self.delete_called = True
 
     def create_and_upload(self, *a, **k):
         raise self.exc
