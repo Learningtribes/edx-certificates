@@ -125,6 +125,20 @@ def main():
                 designation = xqueue_body.get('designation', None)
                 score = xqueue_body.get('score', 0)
                 pdf_info = xqueue_body.get('pdf_info', None)
+
+            except (TypeError, ValueError, KeyError, IOError) as e:
+                log.critical('Unable to parse queue submission ({0}) : {1}'.format(e, certdata))
+                if settings.DEBUG:
+                    raise
+                else:
+                    continue
+
+            try:
+                # Built inside the guarded block, not with the fields above: a missing or unreadable
+                # template makes the constructor raise IOError, and out there that was logged and
+                # skipped with no reply, leaving the certificate in `generating` while XQueue re-served
+                # the same submission. Here it reaches the handler below and the LMS gets an error.
+                #
                 # CertificateGen stores all of these on the instance and only reads them at construction
                 # time, so reusing a cached object is only correct when every one of them matches. The
                 # earlier key left out the template and the example flag, so a learner certificate could
@@ -143,14 +157,6 @@ def main():
                     )
                     last_cert_key = (course_id, template_pdf, course_name, pdf_info, is_example_certificate)
 
-            except (TypeError, ValueError, KeyError, IOError) as e:
-                log.critical('Unable to parse queue submission ({0}) : {1}'.format(e, certdata))
-                if settings.DEBUG:
-                    raise
-                else:
-                    continue
-
-            try:
                 log.info(
                     "Generating certificate for {username} ({name}), "
                     "in {course_id}, with grade {grade}".format(

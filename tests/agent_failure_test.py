@@ -137,6 +137,30 @@ def test_header_is_echoed_back_unchanged(monkeypatch):
     assert manager.replies[0]['xqueue_header'] == submission['xqueue_header']
 
 
+@pytest.mark.parametrize('exc', [
+    IOError('certificate-template.pdf: no such file'),
+    ValueError('unreadable template'),
+])
+def test_constructor_failure_posts_an_error_reply(monkeypatch, exc):
+    """A template the renderer cannot open must be reported, not dropped.
+
+    CertificateGen reads the per-request template in its constructor. When that raised, the
+    agent logged and skipped the submission with no reply, so the certificate stayed in
+    ``generating`` and XQueue kept re-serving the same request.
+    """
+    def unreadable_template():
+        raise exc
+
+    manager = _run_one_iteration(monkeypatch, _submission(BASE_BODY), unreadable_template)
+
+    assert len(manager.replies) == 1, 'a constructor failure must still be answered'
+    body = json.loads(manager.replies[0]['xqueue_body'])
+    assert str(exc) in body['error']
+    assert body['username'] == 'learner'
+    assert body['course_id'] == COURSE_ID
+    assert type(exc).__name__ in body['error_reason']
+
+
 def test_unparseable_submission_is_skipped_silently(monkeypatch):
     """A malformed body must not crash the loop; there is nothing to reply to."""
     submission = {'xqueue_header': '{}', 'xqueue_body': json.dumps({'action': 'create'})}
