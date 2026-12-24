@@ -93,6 +93,22 @@ def _s3_client():
     )
 
 
+def _s3_content_type(dest_path):
+    """boto3 upload_file does not infer MIME types (boto2 did); browsers need ContentType on HTML/PDF."""
+    lower = dest_path.lower()
+    if lower.endswith('.pdf'):
+        return 'application/pdf'
+    if lower.endswith('.html') or lower.endswith('.htm'):
+        return 'text/html; charset=utf-8'
+    if lower.endswith('.sig'):
+        return 'application/pgp-signature'
+    if lower.endswith('.png'):
+        return 'image/png'
+    if lower.endswith('.zip'):
+        return 'application/zip'
+    return 'application/octet-stream'
+
+
 CERT_KEY_ID = settings.CERT_KEY_ID
 logging.config.dictConfig(settings.LOGGING)
 log = logging.getLogger('certificates.' + __name__)
@@ -435,7 +451,10 @@ class CertificateGen(object):
                         try:
                             s3_conn.upload_file(
                                 local_path, BUCKET, dest_path,
-                                ExtraArgs={'ACL': 'public-read'},
+                                ExtraArgs={
+                                    'ACL': 'public-read',
+                                    'ContentType': _s3_content_type(dest_path),
+                                },
                             )
                         except:
                             raise
@@ -2377,7 +2396,10 @@ class CertificateExport(object):
 
             self.s3_conn.upload_file(
                 self.zip_file_name, BUCKET, dest_path,
-                ExtraArgs={'ACL': 'public-read'},
+                ExtraArgs={
+                    'ACL': 'public-read',
+                    'ContentType': _s3_content_type(dest_path),
+                },
             )
             log.info('uploaded {} to {}'.format(self.zip_file_name, dest_path))
 

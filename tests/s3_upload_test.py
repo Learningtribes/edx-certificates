@@ -105,7 +105,19 @@ def test_every_generated_file_is_uploaded_public_read(s3):
         # checked against what was passed at call time rather than afterwards.
         assert os.path.isabs(local_path), 'upload_file needs an absolute local path'
         assert bucket == settings.CERT_BUCKET
-        assert kwargs['ExtraArgs'] == {'ACL': 'public-read'}
+        extra = kwargs['ExtraArgs']
+        assert extra['ACL'] == 'public-read'
+        assert 'ContentType' in extra
+        if dest_path.endswith('.html'):
+            assert extra['ContentType'].startswith('text/html')
+        elif dest_path.endswith('.pdf'):
+            assert extra['ContentType'] == 'application/pdf'
+        elif dest_path.endswith('.sig'):
+            assert extra['ContentType'] == 'application/pgp-signature'
+        elif dest_path.endswith('.png'):
+            assert extra['ContentType'] == 'image/png'
+        elif dest_path.endswith('.zip'):
+            assert extra['ContentType'] == 'application/zip'
         keys.append(dest_path)
 
     assert any(k.startswith(S3_CERT_PATH + os.sep) for k in keys), 'no file under downloads/'
