@@ -112,6 +112,12 @@ def test_every_generated_file_is_uploaded_public_read(s3):
             assert extra['ContentType'].startswith('text/html')
         elif dest_path.endswith('.pdf'):
             assert extra['ContentType'] == 'application/pdf'
+        elif dest_path.endswith('.sig'):
+            assert extra['ContentType'] == 'application/pgp-signature'
+        elif dest_path.endswith('.png'):
+            assert extra['ContentType'] == 'image/png'
+        elif dest_path.endswith('.zip'):
+            assert extra['ContentType'] == 'application/zip'
         keys.append(dest_path)
 
     assert any(k.startswith(S3_CERT_PATH + os.sep) for k in keys), 'no file under downloads/'

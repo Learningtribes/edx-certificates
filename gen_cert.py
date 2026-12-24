@@ -104,6 +104,8 @@ def _s3_content_type(dest_path):
         return 'application/pgp-signature'
     if lower.endswith('.png'):
         return 'image/png'
+    if lower.endswith('.zip'):
+        return 'application/zip'
     return 'application/octet-stream'
 
 

@@ -99,7 +99,7 @@ def test_the_zip_is_uploaded_to_the_bucket(restore_settings):
     key, extra = uploaded[0]
     assert key.startswith('downloads/certs-zip/'), key
     assert key.endswith('.zip'), key
-    assert extra == {'ACL': 'public-read'}, extra
+    assert extra == {'ACL': 'public-read', 'ContentType': 'application/zip'}, extra
 
 
 def test_missing_constituent_is_skipped_not_fatal(restore_settings):
